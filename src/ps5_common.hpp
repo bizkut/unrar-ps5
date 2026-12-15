@@ -138,4 +138,20 @@ struct Ps5ArchiveInfo
 // Set by output streams when a write fails with ENOSPC.
 extern int Ps5LastWriteErrno;
 
+// ---- Resume journal (implemented in ps5_payload.cpp) ----
+// RelPath is the archive-relative member path as normalized by the engine.
+// Returns true if the file was fully extracted and verified in an earlier
+// interrupted run and must not be written again.
+bool Ps5ResumeShouldSkip(const std::string &RelPath);
+// Called after a file has been completely written and closed with a valid
+// checksum. Fsyncs the file and appends it to the journal.
+void Ps5ResumeFileDone(const std::string &RelPath,const std::string &AbsPath,
+                       uint64_t Size,uint32_t Crc,bool HasCrc);
+bool Ps5ResumeActive();
+
+// ---- Status for the web page (implemented in ps5_web.cpp) ----
+void Ps5StatusAddBytes(uint64_t Count);      // RAR: produced bytes.
+void Ps5StatusSetEngineBytes(uint64_t Bytes); // 7z/ZIP: absolute produced bytes.
+void Ps5StatusCurrentFile(const std::string &Name);
+
 #endif

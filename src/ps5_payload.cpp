@@ -2,6 +2,7 @@
 #include "ps5_7z.hpp"
 #include "ps5_zip.hpp"
 #include "ps5_common.hpp"
+#include "ps5_web.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -12,6 +13,8 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <map>
+#include <pthread.h>
 #include <string>
 #ifdef PS5_HOST_TEST
 #include "ps5_host_shim.hpp"
@@ -58,6 +61,10 @@ struct PayloadConfig
   bool test_only;        // test_only=1: verify archive, write nothing.
   bool space_check;      // space_check=0 disables the free-space precheck.
   bool cleanup_on_error; // cleanup_on_error=0 keeps the staging dir for debugging.
+  bool resume;           // resume=1: continue an interrupted extraction.
+  bool resume_verify;    // resume_verify=1: re-check CRC32 of already done files.
+  int web_port;          // web_port=0 disables the status page.
+  int web_linger;        // seconds the status page stays up after the queue.
 };
 
 int Ps5LastWriteErrno=0;
@@ -72,6 +79,13 @@ struct LockGuard
   {
     if (fd>=0)
       close(fd);
+  }
+
+  void Release()
+  {
+    if (fd>=0)
+      close(fd);
+    fd=-1;
   }
 
   bool Acquire()
@@ -373,7 +387,8 @@ static bool IsKnownConfigKey(const std::string &Key)
          Key=="rar_location" || Key=="rar_password" ||
          Key=="delete_after" || Key=="extract_location" || Key=="threads" ||
          Key=="nice" || Key=="cpu_mask" || Key=="progress" ||
-         Key=="test_only" || Key=="space_check" || Key=="cleanup_on_error";
+         Key=="test_only" || Key=="space_check" || Key=="cleanup_on_error" ||
+         Key=="resume" || Key=="resume_verify" || Key=="web_port" || Key=="web_linger";
 }
 
 static bool ConfigLooksValid(const std::string &Path)
@@ -435,6 +450,8 @@ static void LogLine(const char *Fmt,...)
   if (Len>0)
   {
     size_t Size=(size_t)std::min(Len,(int)sizeof(Msg)-2);
+    Msg[Size]=0;
+    Ps5StatusLog(Msg);
     Msg[Size++]='\n';
     write(Fd,Msg,Size);
   }
@@ -455,6 +472,19 @@ extern "C" void Ps5UnrarProgress(int Percent)
     return;
   if (Percent>100)
     Percent=100;
+  Ps5StatusPercent(Percent);
+#ifdef PS5_HOST_TEST
+  {
+    // Host tests only: slow extraction down so it can be killed mid-archive.
+    static int LastThrottled=-1;
+    const char *T=getenv("PS5_TEST_THROTTLE_MS");
+    if (T!=NULL && Percent!=LastThrottled)
+    {
+      LastThrottled=Percent;
+      usleep((useconds_t)atoi(T)*1000);
+    }
+  }
+#endif
 
   int Interval=ProgressInterval<1 ? 10:ProgressInterval;
   int Bucket=(Percent/Interval)*Interval;
@@ -549,7 +579,11 @@ static bool EnsureDefaultConfig(const std::string &ConfigPath,std::string &Error
     "progress=10\n"
     "test_only=0\n"
     "space_check=1\n"
-    "cleanup_on_error=1\n";
+    "cleanup_on_error=1\n"
+    "resume=1\n"
+    "resume_verify=0\n"
+    "web_port=8080\n"
+    "web_linger=60\n";
 
   if (!WriteTextFile(UNRAR_CONFIG,DefaultConfig))
   {
@@ -609,6 +643,20 @@ static void ApplyConfigData(PayloadConfig &Cfg,const std::string &Data,bool Allo
       Cfg.space_check=Value.empty() ? true:ParseBool(Value);
     else if (Key=="cleanup_on_error")
       Cfg.cleanup_on_error=Value.empty() ? true:ParseBool(Value);
+    else if (Key=="resume")
+      Cfg.resume=Value.empty() ? true:ParseBool(Value);
+    else if (Key=="resume_verify")
+      Cfg.resume_verify=ParseBool(Value);
+    else if (Key=="web_port")
+    {
+      int Port=Value.empty() ? 8080:atoi(Value.c_str());
+      Cfg.web_port=(Port<0 || Port>65535) ? 0:Port;
+    }
+    else if (Key=="web_linger")
+    {
+      int Linger=atoi(Value.c_str());
+      Cfg.web_linger=Linger<0 ? 0:(Linger>3600 ? 3600:Linger);
+    }
     else if (Key=="progress")
     {
       Cfg.progress=atoi(Value.c_str());
@@ -635,6 +683,10 @@ static bool LoadConfig(PayloadConfig &Cfg,std::string &Error)
   Cfg.test_only=false;
   Cfg.space_check=true;
   Cfg.cleanup_on_error=true;
+  Cfg.resume=true;
+  Cfg.resume_verify=false;
+  Cfg.web_port=8080;
+  Cfg.web_linger=60;
 
   if (!EnsureDefaultConfig(Cfg.config_path,Error))
     return false;
@@ -1061,6 +1113,7 @@ static void SetRarFailedFile(const wchar *Name)
 void Ps5RarFileStart(const std::wstring &FileName)
 {
   WideToChar(FileName,RarDiag.CurrentFile);
+  Ps5StatusCurrentFile(RarDiag.CurrentFile);
 }
 
 void Ps5RarPasswordRequested(int Type,const std::wstring &FileName)
@@ -1720,6 +1773,512 @@ static std::string HumanDuration(uint64 Ms)
   return Buf;
 }
 
+// ---------------------------------------------------------------------------
+// Resume support.
+//
+// While an archive is extracted, every fully written and fsync'ed file is
+// appended to <extract_location>/.unrar-resume.state:
+//
+//   UNRAR_PS5_RESUME 1
+//   archive=<archive path>
+//   identity=<type>|<volume>:<size>:<mtime>|...
+//   F<TAB><size><TAB><crc32 hex or -><TAB><archive member name>
+//
+// After a kill/power loss the next run finds the state, checks the identity,
+// verifies the listed files in the staging dir (size, optionally CRC32) and
+// tells the engines to skip them. A torn last line is ignored; a lost line
+// only costs a re-extract of that file.
+// ---------------------------------------------------------------------------
+
+#define RESUME_STATE_NAME ".unrar-resume.state"
+#define RESUME_MAGIC "UNRAR_PS5_RESUME 1"
+
+extern "C" unsigned long mz_crc32(unsigned long crc,const unsigned char *ptr,size_t buf_len);
+
+struct ResumeEntry
+{
+  uint64 size;
+  uint32 crc;
+  bool has_crc;
+};
+
+struct ResumeRuntime
+{
+  bool active;
+  int fd;
+  std::string stage;
+  std::map<std::string,ResumeEntry> done;  // verified, skip these
+  uint64 skipped_files;
+  uint64 skipped_bytes;
+  uint64 journaled;
+  pthread_mutex_t mutex;
+};
+
+static ResumeRuntime Resume={false,-1,"",std::map<std::string,ResumeEntry>(),0,0,0,PTHREAD_MUTEX_INITIALIZER};
+
+static std::string ResumeStatePath(const PayloadConfig &Cfg)
+{
+  return JoinPath(Cfg.extract_location,RESUME_STATE_NAME);
+}
+
+static void CollectVolumeSet(const std::string &ArchivePath,ArchiveType Type,std::vector<std::string> &Vols)
+{
+  Vols.clear();
+  std::string Dir=DirName(ArchivePath);
+  std::string Name=BaseName(ArchivePath);
+  std::string Stem=GetArchiveStem(Name);
+  if ((Type==ARCHIVE_7Z && !Is7zVolumeName(Name)) || Type==ARCHIVE_ZIP || Type==ARCHIVE_UNKNOWN)
+  {
+    Vols.push_back(Name);
+    return;
+  }
+  DIR *D=opendir(Dir.c_str());
+  if (D!=NULL)
+  {
+    for (;;)
+    {
+      struct dirent *Entry=readdir(D);
+      if (Entry==NULL)
+        break;
+      std::string Cur=Entry->d_name;
+      if (Cur=="." || Cur=="..")
+        continue;
+      if ((Type==ARCHIVE_RAR && IsArchivePartName(Cur,Stem)) ||
+          (Type==ARCHIVE_7Z && Is7zPartNameForStem(Cur,Stem)))
+        Vols.push_back(Cur);
+    }
+    closedir(D);
+  }
+  if (Vols.empty())
+    Vols.push_back(Name);
+  std::sort(Vols.begin(),Vols.end());
+}
+
+static std::string ArchiveIdentity(const std::string &ArchivePath,ArchiveType Type)
+{
+  std::vector<std::string> Vols;
+  CollectVolumeSet(ArchivePath,Type,Vols);
+  std::string Dir=DirName(ArchivePath);
+  std::string Id=ArchiveTypeName(Type);
+  for (size_t I=0;I<Vols.size();I++)
+  {
+    struct stat St;
+    char Buf[96];
+    if (stat(JoinPath(Dir,Vols[I]).c_str(),&St)==0)
+      snprintf(Buf,sizeof(Buf),":%llu:%lld",(unsigned long long)St.st_size,(long long)St.st_mtime);
+    else
+      snprintf(Buf,sizeof(Buf),":missing");
+    Id+="|"+Vols[I]+Buf;
+  }
+  return Id;
+}
+
+static void SplitBar(const std::string &S,std::vector<std::string> &Out)
+{
+  Out.clear();
+  size_t Start=0;
+  for (;;)
+  {
+    size_t End=S.find('|',Start);
+    Out.push_back(S.substr(Start,End==std::string::npos ? std::string::npos:End-Start));
+    if (End==std::string::npos)
+      break;
+    Start=End+1;
+  }
+}
+
+// Same type and every volume recorded before still has the same size+mtime.
+// Volumes that appeared since (e.g. a missing part copied later) are allowed.
+static bool IdentityCompatible(const std::string &Old,const std::string &New)
+{
+  if (Old==New)
+    return true;
+  std::vector<std::string> A,B;
+  SplitBar(Old,A);
+  SplitBar(New,B);
+  if (A.empty() || B.empty() || A[0]!=B[0])
+    return false;
+  for (size_t I=1;I<A.size();I++)
+  {
+    if (A[I].size()>8 && A[I].compare(A[I].size()-8,8,":missing")==0)
+      continue;
+    if (std::find(B.begin()+1,B.end(),A[I])==B.end())
+      return false;
+  }
+  return true;
+}
+
+struct ResumeStateFile
+{
+  bool valid;
+  std::string archive;
+  std::string identity;
+  std::vector<std::pair<std::string,ResumeEntry> > entries;
+};
+
+static bool LoadResumeState(const std::string &Path,ResumeStateFile &S)
+{
+  S.valid=false;
+  S.archive.clear();
+  S.identity.clear();
+  S.entries.clear();
+  int Fd=open(Path.c_str(),O_RDONLY);
+  if (Fd<0)
+    return false;
+  std::string Data;
+  char Buf[65536];
+  for (;;)
+  {
+    ssize_t N=read(Fd,Buf,sizeof(Buf));
+    if (N<=0)
+      break;
+    Data.append(Buf,(size_t)N);
+    if (Data.size()>(64u<<20))
+      break;
+  }
+  close(Fd);
+
+  size_t Pos=0;
+  int LineNo=0;
+  while (Pos<Data.size())
+  {
+    size_t End=Data.find('\n',Pos);
+    if (End==std::string::npos)
+      break; // torn last line: ignore
+    std::string Line=Data.substr(Pos,End-Pos);
+    Pos=End+1;
+    LineNo++;
+    if (LineNo==1)
+    {
+      if (Line!=RESUME_MAGIC)
+        return false;
+      continue;
+    }
+    if (Line.compare(0,8,"archive=")==0)
+      S.archive=Line.substr(8);
+    else if (Line.compare(0,9,"identity=")==0)
+      S.identity=Line.substr(9);
+    else if (Line.size()>2 && Line[0]=='F' && Line[1]=='\t')
+    {
+      size_t T1=Line.find('\t',2);
+      size_t T2=T1==std::string::npos ? std::string::npos:Line.find('\t',T1+1);
+      if (T2==std::string::npos)
+        continue;
+      ResumeEntry E;
+      E.size=strtoull(Line.substr(2,T1-2).c_str(),NULL,10);
+      std::string CrcStr=Line.substr(T1+1,T2-T1-1);
+      E.has_crc=CrcStr!="-";
+      E.crc=E.has_crc ? (uint32)strtoul(CrcStr.c_str(),NULL,16):0;
+      std::string Name=Line.substr(T2+1);
+      if (!Name.empty())
+        S.entries.push_back(std::make_pair(Name,E));
+    }
+  }
+  S.valid=LineNo>=1 && !S.archive.empty() && !S.identity.empty();
+  return S.valid;
+}
+
+static bool SafeRelPath(const std::string &Rel)
+{
+  if (Rel.empty() || Rel[0]=='/')
+    return false;
+  size_t Start=0;
+  while (Start<=Rel.size())
+  {
+    size_t End=Rel.find('/',Start);
+    if (End==std::string::npos)
+      End=Rel.size();
+    std::string Part=Rel.substr(Start,End-Start);
+    if (Part=="..")
+      return false;
+    Start=End+1;
+  }
+  return true;
+}
+
+static bool FileCrc32(const std::string &Path,uint32 &Crc)
+{
+  int Fd=open(Path.c_str(),O_RDONLY);
+  if (Fd<0)
+    return false;
+  std::vector<unsigned char> Buf(1<<20);
+  unsigned long C=0;
+  for (;;)
+  {
+    ssize_t N=read(Fd,&Buf[0],Buf.size());
+    if (N<0)
+    {
+      close(Fd);
+      return false;
+    }
+    if (N==0)
+      break;
+    C=mz_crc32(C,&Buf[0],(size_t)N);
+  }
+  close(Fd);
+  Crc=(uint32)C;
+  return true;
+}
+
+static void ResumeDeactivate()
+{
+  pthread_mutex_lock(&Resume.mutex);
+  if (Resume.fd>=0)
+    close(Resume.fd);
+  Resume.fd=-1;
+  Resume.active=false;
+  Resume.done.clear();
+  pthread_mutex_unlock(&Resume.mutex);
+}
+
+static bool WriteResumeHeader(const std::string &StatePath,const std::string &ArchivePath,
+                              const std::string &Identity,
+                              const std::vector<std::pair<std::string,ResumeEntry> > &Keep)
+{
+  std::string Tmp=StatePath+".tmp";
+  int Fd=open(Tmp.c_str(),O_WRONLY|O_CREAT|O_TRUNC,0666);
+  if (Fd<0)
+    return false;
+  std::string Data=std::string(RESUME_MAGIC)+"\narchive="+ArchivePath+"\nidentity="+Identity+"\n";
+  for (size_t I=0;I<Keep.size();I++)
+  {
+    char Buf[64];
+    if (Keep[I].second.has_crc)
+      snprintf(Buf,sizeof(Buf),"F\t%llu\t%08x\t",(unsigned long long)Keep[I].second.size,Keep[I].second.crc);
+    else
+      snprintf(Buf,sizeof(Buf),"F\t%llu\t-\t",(unsigned long long)Keep[I].second.size);
+    Data+=Buf+Keep[I].first+"\n";
+  }
+  bool Ok=write(Fd,Data.data(),Data.size())==(ssize_t)Data.size();
+  Ok=fsync(Fd)==0 && Ok;
+  close(Fd);
+  if (!Ok || rename(Tmp.c_str(),StatePath.c_str())!=0)
+  {
+    unlink(Tmp.c_str());
+    return false;
+  }
+  return true;
+}
+
+bool Ps5ResumeActive()
+{
+  return Resume.active;
+}
+
+bool Ps5ResumeShouldSkip(const std::string &RelPath)
+{
+  if (!Resume.active)
+    return false;
+  pthread_mutex_lock(&Resume.mutex);
+  bool Skip=Resume.done.find(RelPath)!=Resume.done.end();
+  pthread_mutex_unlock(&Resume.mutex);
+  return Skip;
+}
+
+void Ps5ResumeFileDone(const std::string &RelPath,const std::string &AbsPath,uint64_t Size,uint32_t Crc,bool HasCrc)
+{
+  (void)AbsPath;
+  if (!Resume.active || RelPath.empty())
+    return;
+  if (RelPath.find('\n')!=std::string::npos || RelPath.find('\t')!=std::string::npos ||
+      RelPath.find('\r')!=std::string::npos)
+    return; // cannot be journaled; will simply be re-extracted next time
+  char Buf[64];
+  if (HasCrc)
+    snprintf(Buf,sizeof(Buf),"F\t%llu\t%08x\t",(unsigned long long)Size,(unsigned)Crc);
+  else
+    snprintf(Buf,sizeof(Buf),"F\t%llu\t-\t",(unsigned long long)Size);
+  std::string Line=Buf+RelPath+"\n";
+  pthread_mutex_lock(&Resume.mutex);
+  if (Resume.fd>=0)
+  {
+    if (write(Resume.fd,Line.data(),Line.size())==(ssize_t)Line.size())
+    {
+      fsync(Resume.fd);
+      Resume.journaled++;
+    }
+  }
+  pthread_mutex_unlock(&Resume.mutex);
+}
+
+// RAR engine hooks (called from extract.cpp).
+bool Ps5RarResumeSkip(const std::wstring &ArcFileName)
+{
+  if (!Resume.active)
+    return false;
+  std::string Name;
+  WideToChar(ArcFileName,Name);
+  return Ps5ResumeShouldSkip(Name);
+}
+
+void Ps5RarResumeFileDone(const std::wstring &ArcFileName,const std::wstring &DestFileName,int64 UnpSize,
+                          uint CRC32,bool HasCRC)
+{
+  if (!Resume.active)
+    return;
+  std::string Name,Dest;
+  WideToChar(ArcFileName,Name);
+  WideToChar(DestFileName,Dest);
+  // UnRAR has closed the file; flush it to disk before journaling it.
+  int Fd=open(Dest.c_str(),O_RDONLY);
+  if (Fd<0)
+    return;
+  bool Synced=fsync(Fd)==0;
+  close(Fd);
+  if (Synced)
+    Ps5ResumeFileDone(Name,Dest,UnpSize<0 ? 0:(uint64)UnpSize,CRC32,HasCRC);
+}
+
+struct ResumePlan
+{
+  bool resumed;
+  uint64 skipped_files;
+  uint64 skipped_bytes;
+  uint64 rejected_files;
+};
+
+// Prepares the staging dir + state for an extract run. Returns false only on
+// fatal staging errors (Error set).
+static bool PrepareResume(const PayloadConfig &Cfg,const std::string &ArchivePath,ArchiveType Type,
+                          const std::string &StagePath,ResumePlan &Plan,std::string &Error)
+{
+  Plan.resumed=false;
+  Plan.skipped_files=0;
+  Plan.skipped_bytes=0;
+  Plan.rejected_files=0;
+  ResumeDeactivate();
+  Resume.skipped_files=0;
+  Resume.skipped_bytes=0;
+  Resume.journaled=0;
+  std::string StatePath=ResumeStatePath(Cfg);
+
+  if (!Cfg.resume)
+  {
+    unlink(StatePath.c_str());
+    if (!RemoveTree(StagePath,Error))
+      return false;
+    if (!MkdirAll(StagePath))
+    {
+      Error="failed to create staging directory";
+      return false;
+    }
+    return true;
+  }
+
+  std::string Identity=ArchiveIdentity(ArchivePath,Type);
+  ResumeStateFile S;
+  bool Have=LoadResumeState(StatePath,S);
+  const char *StaleReason=NULL;
+  struct stat St;
+  bool StageExists=stat(StagePath.c_str(),&St)==0 && S_ISDIR(St.st_mode);
+  if (!Have)
+  {
+    struct stat Sx;
+    if (stat(StatePath.c_str(),&Sx)==0)
+      StaleReason="unreadable_state";
+  }
+  else if (S.archive!=ArchivePath)
+    StaleReason="different_archive";
+  else if (!IdentityCompatible(S.identity,Identity))
+    StaleReason="archive_changed";
+  else if (!StageExists)
+    StaleReason="staging_missing";
+
+  std::vector<std::pair<std::string,ResumeEntry> > Keep;
+  if (Have && StaleReason==NULL)
+  {
+    std::map<std::string,size_t> Seen;
+    for (size_t I=0;I<S.entries.size();I++)
+    {
+      const std::string &Name=S.entries[I].first;
+      const ResumeEntry &E=S.entries[I].second;
+      if (Seen.count(Name))
+        continue;
+      Seen[Name]=I;
+      bool Ok=SafeRelPath(Name);
+      std::string Full=JoinPath(StagePath,Name);
+      struct stat Fs;
+      if (Ok)
+        Ok=stat(Full.c_str(),&Fs)==0 && S_ISREG(Fs.st_mode) && (uint64)Fs.st_size==E.size;
+      if (Ok && Cfg.resume_verify && E.has_crc)
+      {
+        uint32 Crc=0;
+        Ok=FileCrc32(Full,Crc) && Crc==E.crc;
+      }
+      if (!Ok)
+      {
+        Plan.rejected_files++;
+        continue;
+      }
+      Keep.push_back(S.entries[I]);
+      Resume.done[Name]=E;
+      Plan.skipped_files++;
+      Plan.skipped_bytes+=E.size;
+    }
+    Plan.resumed=true;
+    LogLine("resume archive=%s state=found action=resume skipped_files=%llu skipped_bytes=%llu skipped=\"%s\" rejected_files=%llu journal_entries=%llu verify=%s state_path=%s",
+            ArchivePath.c_str(),(unsigned long long)Plan.skipped_files,
+            (unsigned long long)Plan.skipped_bytes,HumanBytes(Plan.skipped_bytes).c_str(),
+            (unsigned long long)Plan.rejected_files,(unsigned long long)S.entries.size(),
+            Cfg.resume_verify ? "crc32":"size",StatePath.c_str());
+    Notify("Resume: %s | %llu file(s), %s already done",BaseName(ArchivePath).c_str(),
+           (unsigned long long)Plan.skipped_files,HumanBytes(Plan.skipped_bytes).c_str());
+  }
+  else
+  {
+    if (StaleReason!=NULL)
+      LogLine("resume archive=%s state=stale reason=%s previous_archive=%s action=discard skipped_files=0 skipped_bytes=0",
+              ArchivePath.c_str(),StaleReason,S.archive.empty() ? "unknown":S.archive.c_str());
+    else
+      LogLine("resume archive=%s state=none action=fresh skipped_files=0 skipped_bytes=0",ArchivePath.c_str());
+    unlink(StatePath.c_str());
+    Resume.done.clear();
+    if (!RemoveTree(StagePath,Error))
+      return false;
+  }
+  if (!MkdirAll(StagePath))
+  {
+    Error="failed to create staging directory";
+    return false;
+  }
+  // Rewrite the state (compacted: only verified entries) and open it for append.
+  if (!WriteResumeHeader(StatePath,ArchivePath,Identity,Keep))
+  {
+    LogLine("resume archive=%s state=write_failed errno=%d action=continue_without_resume",ArchivePath.c_str(),errno);
+    Resume.done.clear();
+    return true;
+  }
+  Resume.fd=open(StatePath.c_str(),O_WRONLY|O_APPEND);
+  Resume.stage=StagePath;
+  Resume.skipped_files=Plan.skipped_files;
+  Resume.skipped_bytes=Plan.skipped_bytes;
+  Resume.active=Resume.fd>=0;
+  return true;
+}
+
+static bool ResumableError(Ps5Error E)
+{
+  switch(E)
+  {
+    case PS5E_NO_SPACE:
+    case PS5E_WRITE:
+    case PS5E_CREATE:
+    case PS5E_READ:
+    case PS5E_MISSING_VOLUME:
+    case PS5E_NO_MEMORY:
+    case PS5E_UNKNOWN:
+      return true;
+    default:
+      return false;
+  }
+}
+
+static void FinishResumeSuccess(const PayloadConfig &Cfg)
+{
+  ResumeDeactivate();
+  unlink(ResumeStatePath(Cfg).c_str());
+}
+
 static uint64 TreeSize(const std::string &Path,int Depth=0)
 {
   struct stat St;
@@ -1872,6 +2431,26 @@ static void CleanupStage(const PayloadConfig &Cfg,const std::string &StagePath,c
     LogLine("cleanup stage_path=%s result=fail reason=%s error=%s",StagePath.c_str(),Why,Error.c_str());
 }
 
+// Failure cleanup with resume awareness:
+//  - resume=1 and a resumable error (I/O, space, missing volume, kill-like
+//    aborts): keep staging + state so the next run continues.
+//  - otherwise cleanup_on_error decides (1=remove staging + state, 0=keep).
+static void CleanupAfterFailure(const PayloadConfig &Cfg,const std::string &StagePath,const char *Why,
+                                Ps5Error E)
+{
+  bool Active=Resume.active;
+  ResumeDeactivate();
+  if (Cfg.resume && Active && ResumableError(E))
+  {
+    LogLine("cleanup stage_path=%s result=kept reason=resumable error=%s why=%s state_path=%s",
+            StagePath.c_str(),Ps5ErrorName(E),Why,ResumeStatePath(Cfg).c_str());
+    return;
+  }
+  if (Cfg.cleanup_on_error)
+    unlink(ResumeStatePath(Cfg).c_str());
+  CleanupStage(Cfg,StagePath,Why);
+}
+
 static bool PathIsInside(const std::string &Path,const std::string &Dir)
 {
   if (Dir.empty())
@@ -1890,6 +2469,7 @@ static int ExtractArchiveInner(const PayloadConfig &Cfg,const std::string &Archi
   ArchiveType Type=DetectArchiveType(ArchivePath);
   Sum.type=Type;
   ProgressLabel=Cfg.test_only ? "testing":"extraction";
+  Ps5StatusBeginArchive(ArchivePath,ArchiveTypeName(Type),Cfg.test_only);
   if (Type==ARCHIVE_UNKNOWN)
   {
     LogLine("archive_error archive=%s reason=unsupported_archive_type",ArchivePath.c_str());
@@ -1902,13 +2482,13 @@ static int ExtractArchiveInner(const PayloadConfig &Cfg,const std::string &Archi
 
   Notify("Archive: %s %u/%u %s",Cfg.test_only ? "testing":"starting",(unsigned)(Index+1),
          (unsigned)Total,BaseName(ArchivePath).c_str());
-  LogLine("start archive=%s archive_type=%s config=%s sidecar_config=%s archive_location=%s extract_location=%s stage_path=%s delete_after=%u threads=%u nice=%d cpu_mask=0x%llx progress=%d test_only=%u space_check=%u cleanup_on_error=%u",
+  LogLine("start archive=%s archive_type=%s config=%s sidecar_config=%s archive_location=%s extract_location=%s stage_path=%s delete_after=%u threads=%u nice=%d cpu_mask=0x%llx progress=%d test_only=%u space_check=%u cleanup_on_error=%u resume=%u resume_verify=%u",
           ArchivePath.c_str(),ArchiveTypeName(Type),Cfg.config_path.c_str(),
           SidecarConfigPath.empty() ? "none":SidecarConfigPath.c_str(),
           Cfg.archive_location.c_str(),Cfg.extract_location.c_str(),StagePath.c_str(),
           Cfg.delete_after ? 1:0,Cfg.threads,Cfg.nice,
           (unsigned long long)Cfg.cpu_mask,Cfg.progress,Cfg.test_only ? 1:0,
-          Cfg.space_check ? 1:0,Cfg.cleanup_on_error ? 1:0);
+          Cfg.space_check ? 1:0,Cfg.cleanup_on_error ? 1:0,Cfg.resume ? 1:0,Cfg.resume_verify ? 1:0);
   LastNotifiedProgress=-10;
 
   if (!Cfg.test_only)
@@ -1939,6 +2519,7 @@ static int ExtractArchiveInner(const PayloadConfig &Cfg,const std::string &Archi
   }
 
   // Header-only pass: unpacked size, missing volumes, missing password.
+  Ps5StatusPhase("reading_headers");
   uint64 InfoStart=NowMs();
   Ps5ArchiveInfo Info;
   bool InfoOk=GetArchiveInfo(Type,ArchivePath,Cfg.archive_password,Info);
@@ -1953,6 +2534,7 @@ static int ExtractArchiveInner(const PayloadConfig &Cfg,const std::string &Archi
     Sum.unpacked_known=true;
     Sum.unpacked=Info.unpacked_bytes;
   }
+  Ps5StatusTotals(Info.unpacked_bytes,InfoOk && Info.unpacked_bytes>0,0);
   if (!InfoOk && (Info.open.error==PS5E_MISSING_VOLUME || Info.open.error==PS5E_MISSING_PASSWORD))
   {
     // Definite errors: fail before writing anything.
@@ -1977,6 +2559,7 @@ static int ExtractArchiveInner(const PayloadConfig &Cfg,const std::string &Archi
 
   if (Cfg.test_only)
   {
+    Ps5StatusPhase("testing");
     uint64 TestStart=NowMs();
     Ps5ArchiveResult R=RunArchiveEngine(Type,Cfg,ArchivePath,"");
     LogEngineResult("test_result",ArchivePath,Type,R,NowMs()-TestStart);
@@ -2002,8 +2585,10 @@ static int ExtractArchiveInner(const PayloadConfig &Cfg,const std::string &Archi
     return R.code;
   }
 
-  if (!RemoveTree(StagePath,Error))
+  ResumePlan Plan;
+  if (!PrepareResume(Cfg,ArchivePath,Type,StagePath,Plan,Error))
   {
+    ResumeDeactivate();
     LogLine("staging_error %s",Error.c_str());
     Sum.result="failed";
     Sum.error_name="STAGING_ERROR";
@@ -2011,15 +2596,8 @@ static int ExtractArchiveInner(const PayloadConfig &Cfg,const std::string &Archi
     Sum.code=1;
     return 1;
   }
-  if (!MkdirAll(StagePath))
-  {
-    LogLine("staging_error failed to create staging directory: %s",StagePath.c_str());
-    Sum.result="failed";
-    Sum.error_name="STAGING_ERROR";
-    Sum.reason="failed to create staging directory";
-    Sum.code=1;
-    return 1;
-  }
+  Ps5StatusResumeInfo(Plan.skipped_files,Plan.skipped_bytes);
+  Ps5StatusTotals(Info.unpacked_bytes,InfoOk && Info.unpacked_bytes>0,Plan.skipped_bytes);
 
   if (Cfg.space_check)
   {
@@ -2031,7 +2609,8 @@ static int ExtractArchiveInner(const PayloadConfig &Cfg,const std::string &Archi
       LogLine("space_check path=%s result=skipped reason=statvfs_failed errno=%d",StagePath.c_str(),Err);
     else
     {
-      uint64 Needed=RequiredSpace(Info.unpacked_bytes);
+      uint64 Remaining=Info.unpacked_bytes>Plan.skipped_bytes ? Info.unpacked_bytes-Plan.skipped_bytes:0;
+      uint64 Needed=RequiredSpace(Remaining);
       bool Enough=Available>=Needed;
       LogLine("space_check path=%s result=%s unpacked_bytes=%llu needed_bytes=%llu available_bytes=%llu needed=\"%s\" available=\"%s\"",
               StagePath.c_str(),Enough ? "ok":"insufficient",
@@ -2042,7 +2621,7 @@ static int ExtractArchiveInner(const PayloadConfig &Cfg,const std::string &Archi
         LogLine("space_error archive=%s path=%s needed_bytes=%llu available_bytes=%llu error=NO_SPACE",
                 ArchivePath.c_str(),Cfg.extract_location.c_str(),
                 (unsigned long long)Needed,(unsigned long long)Available);
-        CleanupStage(Cfg,StagePath,"no_space");
+        CleanupAfterFailure(Cfg,StagePath,"no_space",PS5E_NO_SPACE);
         Sum.result="failed";
         Sum.error_name=Ps5ErrorName(PS5E_NO_SPACE);
         Sum.reason="not enough space on "+Cfg.extract_location+": need "+HumanBytes(Needed)+
@@ -2054,13 +2633,31 @@ static int ExtractArchiveInner(const PayloadConfig &Cfg,const std::string &Archi
   }
 
   uint64 ExtractStart=NowMs();
-  Ps5ArchiveResult R=RunArchiveEngine(Type,Cfg,ArchivePath,StagePath);
+  Ps5ArchiveResult R;
+  Ps5StatusPhase("extracting");
+  if (Plan.resumed && Info.files>0 && Plan.skipped_files>=Info.files)
+  {
+    LogLine("resume archive=%s action=all_files_done skipped_files=%llu skipped_bytes=%llu",
+            ArchivePath.c_str(),(unsigned long long)Plan.skipped_files,(unsigned long long)Plan.skipped_bytes);
+    R.SetSuccess();
+  }
+  else
+  {
+    R=RunArchiveEngine(Type,Cfg,ArchivePath,StagePath);
+    if (R.error==PS5E_NO_FILES && Plan.skipped_files>0)
+    {
+      // Everything left was already extracted by the interrupted run.
+      LogLine("resume archive=%s action=nothing_left skipped_files=%llu",ArchivePath.c_str(),
+              (unsigned long long)Plan.skipped_files);
+      R.SetSuccess();
+    }
+  }
   uint64 ExtractMs=NowMs()-ExtractStart;
   LogEngineResult("extract_result",ArchivePath,Type,R,ExtractMs);
   int Code=R.code;
   if (R.error!=PS5E_NONE)
   {
-    CleanupStage(Cfg,StagePath,"extract_failed");
+    CleanupAfterFailure(Cfg,StagePath,"extract_failed",R.error);
     Sum.result="failed";
     Sum.error_name=Ps5ErrorName(R.error);
     Sum.reason=R.reason;
@@ -2070,9 +2667,15 @@ static int ExtractArchiveInner(const PayloadConfig &Cfg,const std::string &Archi
     Sum.code=Code;
     return Code;
   }
+  FinishResumeSuccess(Cfg);
   Ps5UnrarProgress(100);
+  Ps5StatusPhase("installing");
 
   uint64 StageBytes=TreeSize(StagePath);
+  if (Plan.resumed)
+    LogLine("resume archive=%s action=completed skipped_files=%llu skipped_bytes=%llu extracted_bytes=%llu",
+            ArchivePath.c_str(),(unsigned long long)Plan.skipped_files,(unsigned long long)Plan.skipped_bytes,
+            (unsigned long long)(StageBytes>Plan.skipped_bytes ? StageBytes-Plan.skipped_bytes:0));
   Sum.unpacked_known=true;
   Sum.unpacked=StageBytes;
 
@@ -2083,7 +2686,7 @@ static int ExtractArchiveInner(const PayloadConfig &Cfg,const std::string &Archi
   if (Result==NORMALIZE_ERROR)
   {
     LogLine("normalize_error %s",Error.c_str());
-    CleanupStage(Cfg,StagePath,"normalize_failed");
+    CleanupAfterFailure(Cfg,StagePath,"normalize_failed",PS5E_BAD_ARCHIVE);
     Sum.result="failed";
     Sum.error_name="LAYOUT_ERROR";
     Sum.reason=Error;
@@ -2137,59 +2740,67 @@ static int ExtractArchive(const PayloadConfig &Cfg,const std::string &ArchivePat
   if (Sum.result!="failed")
     Sum.error_name="none";
   EmitSummary(Sum);
+  Ps5StatusEndArchive(Sum.result,Sum.error_name,Sum.reason,NowMs()-Sum.start_ms,Sum.unpacked_known,
+                      Sum.unpacked,Sum.final_path);
   return Code;
 }
 
-int main(int argc,char *argv[])
+static void PrioritizeResumable(const PayloadConfig &Cfg,std::vector<std::string> &Archives)
 {
-#ifdef _UNIX
-  setlocale(LC_ALL,"");
-#endif
+  if (!Cfg.resume || Cfg.test_only || Archives.size()<2)
+    return;
+  ResumeStateFile S;
+  if (!LoadResumeState(ResumeStatePath(Cfg),S))
+    return;
+  for (size_t I=1;I<Archives.size();I++)
+    if (Archives[I]==S.archive)
+    {
+      std::string A=Archives[I];
+      Archives.erase(Archives.begin()+I);
+      Archives.insert(Archives.begin(),A);
+      LogLine("resume queue_priority archive=%s previous_position=%u",A.c_str(),(unsigned)(I+1));
+      return;
+    }
+}
 
-  if (!MkdirAll(UNRAR_DATA_DIR))
+static void StartWebServer(const PayloadConfig &Cfg,size_t QueueSize)
+{
+  if (QueueSize==0)
+    return;
+  if (Cfg.web_port<=0)
   {
-    Notify("UnRAR error: failed to create " UNRAR_DATA_DIR);
-    return 1;
+    LogLine("web result=disabled web_port=0");
+    return;
   }
-
-  LockGuard Lock;
-  if (!Lock.Acquire())
+  std::string Url,Error;
+  if (!Ps5WebStart(Cfg.web_port,Url,Error))
   {
-    Notify("UnRAR: extraction already running");
-    LogLine("lock_error extraction already running");
-    return 1;
+    LogLine("web result=fail port=%d error=\"%s\"",Cfg.web_port,Error.c_str());
+    return;
   }
+  bool KnownIp=Url.find("<console-ip>")==std::string::npos;
+  LogLine("web result=listening bind=0.0.0.0 port=%d url=%s ip_known=%u",Cfg.web_port,Url.c_str(),KnownIp ? 1:0);
+  if (KnownIp)
+    Notify("UnRAR status page: %s",Url.c_str());
+  else
+    Notify("UnRAR status page on port %d",Cfg.web_port);
+}
 
-  PayloadConfig Cfg;
+static void StopWebServer(const PayloadConfig &Cfg,int Code)
+{
+  Ps5StatusFinished(Code,Cfg.web_linger);
+  if (!Ps5WebRunning())
+    return;
+  LogLine("web linger_s=%d",Cfg.web_linger);
+  for (int I=0;I<Cfg.web_linger*10;I++)
+    usleep(100*1000);
+  Ps5WebStop();
+  LogLine("web result=stopped");
+}
+
+static int RunQueue(const PayloadConfig &Cfg,const std::vector<std::string> &Archives,bool AutoMode)
+{
   std::string Error;
-  if (!LoadConfig(Cfg,Error))
-  {
-    Notify("UnRAR error: %s",Error.c_str());
-    LogLine("config_error %s",Error.c_str());
-    return 1;
-  }
-
-  bool AutoMode=Cfg.filenames.empty();
-  std::vector<std::string> Archives;
-  if (!BuildArchiveQueue(Cfg,Archives,Error))
-  {
-    Notify("UnRAR error: %s",Error.c_str());
-    LogLine("archive_error %s",Error.c_str());
-    return 1;
-  }
-
-  if (argc>1 && argv[1]!=NULL && argv[1][0]!=0)
-  {
-    AutoMode=false;
-    Archives.clear();
-    std::vector<std::string> Keys;
-    AddUniqueArchive(Archives,Keys,argv[1]);
-  }
-
-  ProgressInterval=Cfg.progress;
-
-  LogLine("queue config=%s archives=%u progress=%d test_only=%u",Cfg.config_path.c_str(),
-          (unsigned)Archives.size(),Cfg.progress,Cfg.test_only ? 1:0);
   int FinalCode=RARX_SUCCESS;
   bool AnyInstalled=false;
   unsigned Tested=0,Failed=0,InstalledCount=0;
@@ -2197,6 +2808,7 @@ int main(int argc,char *argv[])
   {
     PayloadConfig ArchiveCfg=Cfg;
     std::string SidecarConfigPath;
+    Ps5StatusQueue((unsigned)(I+1),(unsigned)Archives.size());
     if (!ApplySidecarConfigForArchive(ArchiveCfg,Archives[I],SidecarConfigPath,Error))
     {
       Notify("UnRAR error: %s",Error.c_str());
@@ -2250,4 +2862,64 @@ int main(int argc,char *argv[])
           (unsigned)Archives.size(),InstalledCount,Tested,Failed,FinalCode);
 
   return FinalCode;
+}
+
+int main(int argc,char *argv[])
+{
+#ifdef _UNIX
+  setlocale(LC_ALL,"");
+#endif
+
+  if (!MkdirAll(UNRAR_DATA_DIR))
+  {
+    Notify("UnRAR error: failed to create " UNRAR_DATA_DIR);
+    return 1;
+  }
+
+  LockGuard Lock;
+  if (!Lock.Acquire())
+  {
+    Notify("UnRAR: extraction already running");
+    LogLine("lock_error extraction already running");
+    return 1;
+  }
+
+  PayloadConfig Cfg;
+  std::string Error;
+  if (!LoadConfig(Cfg,Error))
+  {
+    Notify("UnRAR error: %s",Error.c_str());
+    LogLine("config_error %s",Error.c_str());
+    return 1;
+  }
+
+  bool AutoMode=Cfg.filenames.empty();
+  std::vector<std::string> Archives;
+  if (!BuildArchiveQueue(Cfg,Archives,Error))
+  {
+    Notify("UnRAR error: %s",Error.c_str());
+    LogLine("archive_error %s",Error.c_str());
+    return 1;
+  }
+
+  if (argc>1 && argv[1]!=NULL && argv[1][0]!=0)
+  {
+    AutoMode=false;
+    Archives.clear();
+    std::vector<std::string> Keys;
+    AddUniqueArchive(Archives,Keys,argv[1]);
+  }
+
+  ProgressInterval=Cfg.progress;
+  PrioritizeResumable(Cfg,Archives);
+  StartWebServer(Cfg,Archives.size());
+
+  LogLine("queue config=%s archives=%u progress=%d test_only=%u resume=%u web_port=%d",Cfg.config_path.c_str(),
+          (unsigned)Archives.size(),Cfg.progress,Cfg.test_only ? 1:0,Cfg.resume ? 1:0,Cfg.web_port);
+  int Code=RunQueue(Cfg,Archives,AutoMode);
+  // Release the lock before lingering so a new run is not blocked by the
+  // status page (the new run just won't get the web port while it lingers).
+  Lock.Release();
+  StopWebServer(Cfg,Code);
+  return Code;
 }

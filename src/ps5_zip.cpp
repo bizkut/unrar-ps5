@@ -162,6 +162,7 @@ size_t ZipWriteFunc(void *Opaque,mz_uint64 Ofs,const void *Buf,size_t N)
     }
   }
   *W->Processed+=N;
+  Ps5StatusSetEngineBytes(*W->Processed);
   if (W->Total>0)
     Ps5UnrarProgress((int)std::min<uint64_t>((*W->Processed)*100/W->Total,100));
   return N;
@@ -302,6 +303,14 @@ Ps5ArchiveResult RunZipExtract(const std::string &ArchivePath,const std::string 
       continue;
     }
 
+    if (!TestOnly && Ps5ResumeActive() && Ps5ResumeShouldSkip(Member))
+    {
+      // Already extracted and verified in an interrupted earlier run.
+      Failed=false;
+      continue;
+    }
+    Ps5StatusCurrentFile(Member);
+
     if (Stat.m_is_encrypted)
     {
       Result.SetError(PS5E_UNKNOWN_FORMAT,"encrypted ZIP entries are not supported (extract on a PC)");
@@ -345,8 +354,11 @@ Ps5ArchiveResult RunZipExtract(const std::string &ArchivePath,const std::string 
     Reader.ReadErrno=0;
     mz_bool Ok=mz_zip_reader_extract_to_callback(&Zip,I,ZipWriteFunc,&Writer,0);
     int CloseRes=0;
+    bool Synced=false;
     if (Writer.Fd>=0)
     {
+      if (Ok && Writer.WriteErrno==0 && Ps5ResumeActive())
+        Synced=fsync(Writer.Fd)==0;
       CloseRes=close(Writer.Fd);
       if (CloseRes!=0 && Writer.WriteErrno==0)
         Writer.WriteErrno=errno;
@@ -374,6 +386,8 @@ Ps5ArchiveResult RunZipExtract(const std::string &ArchivePath,const std::string 
         Result.SetError(PS5E_UNKNOWN,std::string("zip error: ")+mz_zip_get_error_string(E));
       break;
     }
+    if (Synced && CloseRes==0)
+      Ps5ResumeFileDone(Member,JoinPathZ(DestPath,Member),Stat.m_uncomp_size,Stat.m_crc32,true);
     Failed=false;
   }
 

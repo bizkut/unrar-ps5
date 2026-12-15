@@ -423,6 +423,18 @@ public:
     Fd=open(Path.c_str(),O_WRONLY|O_CREAT|O_TRUNC,0666);
     return Fd>=0;
   }
+
+  // Flushes data to disk (for the resume journal) and closes the file.
+  bool SyncAndClose()
+  {
+    if (Fd<0)
+      return false;
+    bool Ok=fsync(Fd)==0;
+    if (close(Fd)!=0)
+      Ok=false;
+    Fd=-1;
+    return Ok;
+  }
 };
 
 Z7_COM7F_IMF(CPosixOutStream::Write(const void *Data,UInt32 SizeToWrite,UInt32 *ProcessedSize))
@@ -540,7 +552,8 @@ public:
     Archive(ArchiveHandler),DestPath(Dest),Password(AsciiToUString(PasswordUtf8)),
     PasswordDefined(!PasswordUtf8.empty()),Total(0),LastOpResult(NExtract::NOperationResult::kOK),
     TestMode(Test),CurrentIndex((UInt32)(Int32)-1),FailedIndex((UInt32)(Int32)-1),
-    PasswordRequested(false),Completed(0),CreateFailed(false),CreateErrno(0) {}
+    PasswordRequested(false),Completed(0),CreateFailed(false),CreateErrno(0),
+    CurOutSpec(NULL),CurSize(0),CurCrc(0),CurHasCrc(false) {}
 
   int GetLastOpResult() const { return LastOpResult; }
 
@@ -552,6 +565,16 @@ public:
   bool CreateFailed;
   int CreateErrno;
   std::string CreateFailedPath;
+
+  // Current output file, kept alive until SetOperationResult so it can be
+  // fsynced and journaled for resume.
+  CMyComPtr<ISequentialOutStream> CurOut;
+  CPosixOutStream *CurOutSpec;
+  std::string CurMember;
+  std::string CurFullPath;
+  UInt64 CurSize;
+  UInt32 CurCrc;
+  bool CurHasCrc;
 };
 
 Z7_COM7F_IMF(CExtractCallback::SetTotal(UInt64 TotalValue))
@@ -563,7 +586,10 @@ Z7_COM7F_IMF(CExtractCallback::SetTotal(UInt64 TotalValue))
 Z7_COM7F_IMF(CExtractCallback::SetCompleted(const UInt64 *CompleteValue))
 {
   if (CompleteValue)
+  {
     Completed=*CompleteValue;
+    Ps5StatusSetEngineBytes(Completed);
+  }
   if (CompleteValue && Total>0)
   {
     UInt64 Percent=(*CompleteValue)*100/Total;
@@ -577,7 +603,10 @@ Z7_COM7F_IMF(CExtractCallback::GetStream(UInt32 Index,ISequentialOutStream **Out
 {
   *OutStream=NULL;
   CurrentIndex=Index;
-  if (AskExtractMode!=NExtract::NAskMode::kExtract || TestMode)
+  CurOut.Release();
+  CurOutSpec=NULL;
+  CurMember.clear();
+  if (AskExtractMode==NExtract::NAskMode::kSkip)
     return S_OK;
 
   NCOM::CPropVariant Prop;
@@ -592,6 +621,9 @@ Z7_COM7F_IMF(CExtractCallback::GetStream(UInt32 Index,ISequentialOutStream **Out
     return E_FAIL;
 
   Member=NormalizeMemberPath(Member);
+  Ps5StatusCurrentFile(Member);
+  if (AskExtractMode!=NExtract::NAskMode::kExtract || TestMode)
+    return S_OK;
   if (!IsSafeMemberPath(Member))
     return E_FAIL;
 
@@ -631,6 +663,24 @@ Z7_COM7F_IMF(CExtractCallback::GetStream(UInt32 Index,ISequentialOutStream **Out
     return ErrnoToHresult();
   }
 
+  CurOut=Stream;
+  CurOutSpec=StreamSpec;
+  CurMember=Member;
+  CurFullPath=FullPath;
+  CurSize=0;
+  CurCrc=0;
+  CurHasCrc=false;
+  {
+    NCOM::CPropVariant SizeProp;
+    if (Archive->GetProperty(Index,kpidSize,&SizeProp)==S_OK && SizeProp.vt==VT_UI8)
+      CurSize=SizeProp.uhVal.QuadPart;
+    NCOM::CPropVariant CrcProp;
+    if (Archive->GetProperty(Index,kpidCRC,&CrcProp)==S_OK && CrcProp.vt==VT_UI4)
+    {
+      CurCrc=CrcProp.ulVal;
+      CurHasCrc=true;
+    }
+  }
   *OutStream=Stream.Detach();
   return S_OK;
 }
@@ -642,6 +692,15 @@ Z7_COM7F_IMF(CExtractCallback::PrepareOperation(Int32))
 
 Z7_COM7F_IMF(CExtractCallback::SetOperationResult(Int32 OpRes))
 {
+  if (OpRes==NExtract::NOperationResult::kOK && CurOutSpec!=NULL && !CurMember.empty())
+  {
+    bool Synced=CurOutSpec->SyncAndClose();
+    if (Synced && Ps5ResumeActive())
+      Ps5ResumeFileDone(CurMember,CurFullPath,CurSize,CurCrc,CurHasCrc);
+  }
+  CurOut.Release();
+  CurOutSpec=NULL;
+  CurMember.clear();
   if (OpRes!=NExtract::NOperationResult::kOK)
   {
     if (LastOpResult==NExtract::NOperationResult::kOK)
@@ -875,9 +934,40 @@ Ps5ArchiveResult Run7zExtract(const std::string &ArchivePath,
   if (!Open7z(ArchivePath,Password,Threads,Archive,Result))
     return Result;
 
+  // Resume: only request items that are not already extracted. For solid
+  // blocks 7-Zip still decodes the preceding (already done) items in memory
+  // and passes them with kSkip, so nothing is written twice.
+  std::vector<UInt32> Indices;
+  bool Subset=false;
+  if (!TestOnly && Ps5ResumeActive())
+  {
+    UInt32 Num=0;
+    Archive->GetNumberOfItems(&Num);
+    for (UInt32 I=0;I<Num;I++)
+    {
+      NCOM::CPropVariant DirProp;
+      bool IsDir=Archive->GetProperty(I,kpidIsDir,&DirProp)==S_OK && DirProp.vt==VT_BOOL &&
+                 DirProp.boolVal!=VARIANT_FALSE;
+      if (!IsDir && Ps5ResumeShouldSkip(ItemPath7z(Archive,I)))
+      {
+        Subset=true;
+        continue;
+      }
+      Indices.push_back(I);
+    }
+    if (Subset && Indices.empty())
+    {
+      Result.SetSuccess();
+      Archive->Close();
+      return Result;
+    }
+  }
+
   CExtractCallback *ExtractCallbackSpec=new CExtractCallback(Archive,DestPath,Password,TestOnly);
   CMyComPtr<IArchiveExtractCallback> ExtractCallback=ExtractCallbackSpec;
-  HRESULT ExtractResult=Archive->Extract(NULL,(UInt32)(Int32)-1,TestOnly ? 1:0,ExtractCallback);
+  HRESULT ExtractResult=Subset ?
+    Archive->Extract(&Indices[0],(UInt32)Indices.size(),0,ExtractCallback) :
+    Archive->Extract(NULL,(UInt32)(Int32)-1,TestOnly ? 1:0,ExtractCallback);
   Result.processed_bytes=ExtractCallbackSpec->Completed;
 
   UInt32 FailedIndex=ExtractCallbackSpec->FailedIndex;

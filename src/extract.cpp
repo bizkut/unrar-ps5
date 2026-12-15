@@ -1,5 +1,12 @@
 #include "rar.hpp"
 
+#ifdef PS5_PAYLOAD
+// Resume hooks implemented in ps5_payload.cpp.
+bool Ps5RarResumeSkip(const std::wstring &ArcFileName);
+void Ps5RarResumeFileDone(const std::wstring &ArcFileName,const std::wstring &DestFileName,
+                          int64 UnpSize,uint CRC32,bool HasCRC);
+#endif
+
 CmdExtract::CmdExtract(CommandData *Cmd)
 {
   CmdExtract::Cmd=Cmd;
@@ -526,6 +533,14 @@ bool CmdExtract::ExtractCurrentFile(Archive &Arc,size_t HeaderSize,bool &Repeat)
     else
       MatchFound=false; // Skip only the current file for non-solid archive.
   
+#ifdef PS5_PAYLOAD
+  // Resume: a file already fully extracted and verified in a previous,
+  // interrupted run is not selected. In non-solid archives UnRAR seeks past
+  // it; in solid archives it is decoded in memory (SkipSolid) and not written.
+  if (MatchFound && !Cmd->Test && !Arc.IsArcDir() && Ps5RarResumeSkip(ArcFileName))
+    MatchFound=false;
+#endif
+
   if (MatchFound || RefTarget || (SkipSolid=Arc.Solid)!=false)
   {
     // First common call of uiStartFileExtract. It is done before overwrite
@@ -1050,6 +1065,12 @@ bool CmdExtract::ExtractCurrentFile(Archive &Arc,size_t HeaderSize,bool &Repeat)
         }
 
         PrevProcessed=true;
+#ifdef PS5_PAYLOAD
+        if (!BrokenFile && ValidCRC && !LinkEntry && !Arc.IsArcDir())
+          Ps5RarResumeFileDone(ArcFileName,DestFileName,Arc.FileHead.UnpSize,
+                               Arc.FileHead.FileHash.CRC32,
+                               Arc.FileHead.FileHash.Type==HASH_CRC32);
+#endif
       }
     }
   }

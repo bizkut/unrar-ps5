@@ -135,9 +135,13 @@ progress=10
 test_only=0
 space_check=1
 cleanup_on_error=1
+resume=1
+resume_verify=0
+web_port=8080
+web_linger=60
 ```
 
-The last three keys are new in v2. Older configs without them keep working; the defaults shown above apply.
+`test_only`, `space_check` and `cleanup_on_error` are new in v2; `resume`, `resume_verify`, `web_port` and `web_linger` are new in v3. Older configs without them keep working; the defaults shown above apply. To get exactly the v2 behaviour, set `resume=0` and `web_port=0`.
 
 Test an archive without installing anything:
 
@@ -192,7 +196,92 @@ progress=10
 | `progress` | `10` | Notification interval in percent. For example, `10` notifies every 10%; `5` notifies every 5%. Values are clamped to `1`-`100`. |
 | `test_only` | `0` | Set to `1` to verify the whole archive (RAR test mode / 7z test / ZIP CRC check) without writing anything: no staging directory, no install, no delete. Every queued archive is tested (auto-discovery does not stop after the first one). The result is logged as `test_result ...` and notified as `Archive test OK` or `Archive test FAILED`. |
 | `space_check` | `1` | Before extracting, the payload reads the archive headers, sums the unpacked size and compares it with the free space (`statvfs`) of `<extract_location>/.unrar-staging`. Needed space is unpacked size + 1% + 64 MiB. If space is short the archive is not extracted (`error=NO_SPACE`). Set to `0` to skip the check. If the size cannot be read (e.g. encrypted headers without password) or `statvfs` fails, the check is skipped and logged. |
-| `cleanup_on_error` | `1` | When extraction or normalization fails, remove the partially extracted `<extract_location>/.unrar-staging` directory. The archive and existing `<TitleID>-app` folders are never touched. Set to `0` to keep the staging directory for debugging. |
+| `cleanup_on_error` | `1` | When extraction or normalization fails, remove the partially extracted `<extract_location>/.unrar-staging` directory (and the resume state). The archive and existing `<TitleID>-app` folders are never touched. Set to `0` to keep the staging directory for debugging. With `resume=1`, *resumable* failures keep the staging directory regardless of this key; see [Resume](#resume-after-interruption). |
+| `resume` | `1` | Continue an interrupted extraction (payload killed, console turned off, out of space, missing volume, I/O error) instead of starting over. Files that were completely written are skipped on the next run. `0` restores the v2 behaviour (staging is always wiped before extracting). |
+| `resume_verify` | `0` | On resume, files already done are checked by size. Set to `1` to also re-read them and compare their CRC32 with the archive (slower, reads every finished file once). |
+| `web_port` | `8080` | TCP port of the read-only browser progress page (`http://<console-ip>:8080/`). `0` disables the page. If the port cannot be bound, the payload logs it and extracts without the page. |
+| `web_linger` | `60` | Seconds the progress page stays up after the queue has finished, so the final result can still be read. `0`-`3600`. |
+
+## Resume After Interruption
+
+With `resume=1` (default) the payload journals its progress in
+`<extract_location>/.unrar-resume.state` while it extracts into
+`<extract_location>/.unrar-staging`:
+
+```text
+UNRAR_PS5_RESUME 1
+archive=/data/unrar/PPSA12345.rar
+identity=rar|PPSA12345.part1.rar:4294967296:1733512345|PPSA12345.part2.rar:...
+F	1048576	1f6b9ec6	PPSA12345/eboot.bin
+F	...
+```
+
+- A file is journaled only after it is completely written, its CRC was verified by the engine, and it was `fsync`ed. The journal line itself is `fsync`ed too. A torn last line (power loss while writing it) is ignored; at worst that one file is extracted again.
+- On the next run the state is used only if it belongs to the same archive path **and** every volume recorded in `identity=` still has the same size and mtime (new volumes, e.g. a missing part copied later, are allowed). Otherwise it is discarded and extraction starts fresh.
+- Every journaled file is checked in the staging dir (size; with `resume_verify=1` also CRC32). Files that fail the check are extracted again. The file that was being written when the payload died is never in the journal and is extracted again (overwritten).
+- If the interrupted archive is in the queue, it is moved to the front so it is finished first.
+- After a successful install the state file is deleted. `test_only=1` never reads or changes staging or state.
+
+Engines:
+
+- **RAR (non-solid)**: done files are skipped without decompressing them.
+- **RAR solid**: UnRAR must still decode the solid stream from the start, but done files are decoded in memory only (no writes, no CRC work for skipped files). So a resume saves the write time, not the decode time.
+- **7z non-solid**: only the remaining items are requested from the 7-Zip engine.
+- **7z solid**: 7-Zip decodes each solid block from its start; done items in a block are decoded but not written. Blocks that are complete are skipped entirely.
+- **ZIP**: done entries are skipped (ZIP entries are independent).
+
+### Resume and `cleanup_on_error`
+
+| Failure | `resume=1` | `resume=0` |
+| --- | --- | --- |
+| Resumable: killed/power loss, `NO_SPACE` (precheck or during write), `ERAR_EWRITE`, `ERAR_ECREATE`, `ERAR_EREAD`, `ERAR_EOPEN` (missing volume), `ERAR_NO_MEMORY`, unknown/user break | staging + state are **kept** (`cleanup ... result=kept reason=resumable`), whatever `cleanup_on_error` says | `cleanup_on_error` decides (v2) |
+| Not resumable: `ERAR_BAD_DATA`, `ERAR_BAD_ARCHIVE`, `ERAR_UNKNOWN_FORMAT`, `ERAR_BAD_PASSWORD`, `ERAR_MISSING_PASSWORD`, layout errors | `cleanup_on_error=1` removes staging + state; `0` keeps both | `cleanup_on_error` decides (v2) |
+
+Errors that are detected before anything is written (missing volume / missing password in the header pass) leave an existing staging directory alone. Fix the cause (free space, copy the missing part, set the password) and run the payload again; it continues where it stopped. To force a fresh start, delete `.unrar-resume.state` or set `resume=0` once.
+
+Log lines:
+
+```text
+resume archive=/data/unrar/PPSA12345.rar state=found action=resume skipped_files=812 skipped_bytes=20132659200 skipped="18.75 GiB" rejected_files=0 journal_entries=812 verify=size state_path=/data/homebrew/.unrar-resume.state
+resume archive=... state=stale reason=archive_changed previous_archive=... action=discard skipped_files=0 skipped_bytes=0
+resume archive=... state=none action=fresh skipped_files=0 skipped_bytes=0
+resume archive=... action=all_files_done skipped_files=... skipped_bytes=...
+resume archive=... action=completed skipped_files=... skipped_bytes=... extracted_bytes=...
+resume queue_priority archive=... previous_position=3
+cleanup stage_path=... result=kept reason=resumable error=NO_SPACE why=extract_failed state_path=...
+```
+
+`reason=` for a stale state is `different_archive`, `archive_changed`, `staging_missing` or `unreadable_state`. A notification `Resume: <archive> | <n> file(s), <size> already done` is shown when a resume starts.
+
+## Browser Progress Page
+
+With `web_port=8080` (default) the payload starts a small HTTP server in its own thread, listening on all interfaces (`0.0.0.0`). Open `http://<console-ip>:8080/` on a phone or PC in the same network. The URL is logged and sent as a notification (`UnRAR status page: http://192.168.1.50:8080/`) when the console IP can be determined; otherwise the notification only shows the port.
+
+The page polls every second (JavaScript `fetch`; without JavaScript it refreshes itself every 3 s) and shows the current archive, archive type, mode (extract/test), phase, queue position, percent, bytes done/total, speed (10 s window), ETA, current file, elapsed time, resume info, the results of finished archives and the last 50 log lines.
+
+Endpoints (GET/HEAD only, everything else is `405`; unknown paths `404`):
+
+| Path | Content |
+| --- | --- |
+| `/` or `/index.html` | HTML page |
+| `/status.json` | `{"state":"running","archive":"...","archive_type":"rar","mode":"extract","phase":"extracting","queue_index":1,"queue_total":2,"percent":37,"bytes_done":...,"bytes_total":...,"speed_bps":...,"eta_s":...,"current_file":"...","archive_elapsed_s":...,"queue_elapsed_s":...,"resume":{"skipped_files":0,"skipped_bytes":0},"final_code":null,"linger_remaining_s":null,"url":"...","results":[...]}` |
+| `/log` | last 200 log lines, `text/plain` |
+
+`state` is `starting`, `running` or `finished`; `phase` is `starting`, `reading_headers`, `testing`, `extracting`, `installing` or `done`.
+
+Design: the server is read-only and has no way to change anything. Extraction never waits on the network: the extraction thread only updates counters/strings under a short mutex. Each client gets its own short-lived thread (max 8 at once, then `503`) with 3 s socket timeouts, so slow or idle clients cannot block it. After the queue ends the page keeps answering for `web_linger` seconds (`state=finished`, final exit code and results), then the server is closed and the payload exits. The lock file is released before the linger, so a new payload run is not blocked; it just won't get the port until the old page has stopped (it then logs `web result=fail` and works without the page).
+
+Log lines:
+
+```text
+web result=listening bind=0.0.0.0 port=8080 url=http://192.168.1.50:8080/ ip_known=1
+web result=disabled web_port=0
+web result=fail port=8080 error="bind failed: Address already in use"
+web linger_s=60
+web result=stopped
+```
+
+There is no authentication: anyone in your network can read the page (archive names, paths and log lines). Set `web_port=0` if that is a concern.
 
 ## Multiple Archives
 
@@ -254,7 +343,7 @@ summary archive=/data/unrar/PPSA12345.rar archive_type=rar mode=extract result=i
 
 `result=` is `installed`, `skipped`, `test_ok` or `failed`. Failed summaries add `reason="..."` and, when known, `failed_file="..."`.
 
-Other new log lines: `archive_info` (header pass: unpacked size, file count, early errors), `space_check` (needed vs available bytes), `space_error`, `test_result`, `cleanup` (staging removal after a failure), `rar_message` (raw UnRAR error messages, max 20 per archive), and `queue_done` (installed/tested/failed counts).
+Other new log lines: `archive_info` (header pass: unpacked size, file count, early errors), `space_check` (needed vs available bytes), `space_error`, `test_result`, `cleanup` (staging removal after a failure), `rar_message` (raw UnRAR error messages, max 20 per archive), and `queue_done` (installed/tested/failed counts). v3 adds `resume` and `web` lines (see above); the `start` line gains `resume=` and `resume_verify=`, the `queue` line gains `resume=` and `web_port=`.
 
 Useful log fields include selected config path, selected archive, `archive_type=rar|7z`, archive location, extract location, `stage_path=`, delete-after state, thread count, progress interval, priority result, CPU mask result, extraction time, normalization time, TitleID, and final path. Multipart 7z failures include `missing_volume=` when the missing part is known.
 
@@ -359,7 +448,7 @@ unrar_ps5.elf
 
 ## Host Tests
 
-`hosttest/` (outside this source tree, in the build workspace) contains a Linux build of the payload logic (`-DPS5_HOST_TEST`, `src/ps5_host_shim.hpp`, `src/ps5_host_notify.c`) and integration tests that run it against real RAR5, 7z and ZIP archives (good, corrupt, password-protected, encrypted headers, missing volumes, unsafe paths). These files are not used by the PS5 build.
+`hosttest/` and `hosttest-v3/` (outside this source tree, in the build workspace) contain a Linux build of the payload logic (`-DPS5_HOST_TEST`, `src/ps5_host_shim.hpp`, `src/ps5_host_notify.c`) and integration tests that run it against real RAR5, 7z and ZIP archives (good, corrupt, password-protected, encrypted headers, missing volumes, unsafe paths). These files are not used by the PS5 build.
 
 ## Third-Party Code
 

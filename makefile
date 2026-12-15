@@ -33,7 +33,7 @@ COMMON_OBJ := \
 	$(SRC_DIR)/cmddata.o $(SRC_DIR)/ui.o $(SRC_DIR)/largepage.o
 
 UNRAR_OBJ := $(SRC_DIR)/filestr.o $(SRC_DIR)/recvol.o $(SRC_DIR)/rs.o $(SRC_DIR)/scantree.o $(SRC_DIR)/qopen.o
-PAYLOAD_OBJ := $(SRC_DIR)/ps5_payload.o $(SRC_DIR)/ps5_7z.o $(SRC_DIR)/ps5_7z_stubs.o $(SRC_DIR)/ps5_zip.o
+PAYLOAD_OBJ := $(SRC_DIR)/ps5_payload.o $(SRC_DIR)/ps5_7z.o $(SRC_DIR)/ps5_7z_stubs.o $(SRC_DIR)/ps5_zip.o $(SRC_DIR)/ps5_web.o
 
 MINIZ_DIR := miniz
 MINIZ_DEFINES := -DMINIZ_NO_STDIO -DMINIZ_NO_TIME \
@@ -93,11 +93,14 @@ all: $(ELF)
 $(SRC_DIR)/%.o: $(SRC_DIR)/%.cpp
 	$(CXX) $(CXXFLAGS) $(DEFINES) -DUNRAR -c $< -o $@
 
-$(SRC_DIR)/ps5_payload.o: $(SRC_DIR)/ps5_payload.cpp $(SRC_DIR)/ps5_common.hpp $(SRC_DIR)/ps5_7z.hpp $(SRC_DIR)/ps5_zip.hpp
+$(SRC_DIR)/ps5_payload.o: $(SRC_DIR)/ps5_payload.cpp $(SRC_DIR)/ps5_common.hpp $(SRC_DIR)/ps5_web.hpp $(SRC_DIR)/ps5_7z.hpp $(SRC_DIR)/ps5_zip.hpp
 	$(CXX) $(CXXFLAGS) $(DEFINES) -DUNRAR -c $< -o $@
 
 $(SRC_DIR)/ps5_zip.o: $(SRC_DIR)/ps5_zip.cpp $(SRC_DIR)/ps5_zip.hpp $(SRC_DIR)/ps5_common.hpp
 	$(CXX) $(CXXFLAGS) $(MINIZ_DEFINES) -c $< -o $@
+
+$(SRC_DIR)/ps5_web.o: $(SRC_DIR)/ps5_web.cpp $(SRC_DIR)/ps5_web.hpp $(SRC_DIR)/ps5_common.hpp
+	$(CXX) $(CXXFLAGS) $(DEFINES) -c $< -o $@
 
 $(MINIZ_DIR)/miniz.o: $(MINIZ_DIR)/miniz.c $(MINIZ_DIR)/miniz.h
 	$(CC) $(CFLAGS) -Wno-unused-function $(MINIZ_DEFINES) -c $< -o $@
