@@ -63,7 +63,9 @@ Search priority:
 /data/unrar/config.ini
 ```
 
-`<USB>/unrar/config.ini` is preferred because it avoids accidentally using an unrelated root-level config file. A USB config is accepted only if it contains at least one known unrar-ps5 key, such as `filename=`, `archive_location=`, `extract_location=`, or `archive_password=`.
+`<USB>/unrar/config.ini` is preferred because it avoids accidentally using an unrelated root-level config file. A USB config is accepted only if it contains at least one known unrar-ps5 key. Every option listed under Config Options counts, old and new (`test_only=1` alone is enough). The selected file is logged as `config_selected path=...`.
+
+Parsing rules (all config and sidecar files): a UTF-8 BOM is ignored, CRLF line endings are fine, keys are case-insensitive and may have spaces around `=`, lines starting with `#`, `;` or `[` are comments. For numeric/boolean options an inline comment after a space (`web_port=0 ; off`, `test_only=1 # check`) is ignored. Text values (`filename`, `archive_location`, `extract_location`, passwords) are taken verbatim to the end of the line (only leading/trailing spaces are removed), so a password may contain `#` or `;`. Passwords and file names may contain non-ASCII characters (UTF-8).
 
 Logs and the lock file stay under:
 
@@ -195,7 +197,7 @@ progress=10
 | `cpu_mask` | `0` | Optional CPU affinity mask, for example `0xff`. `0` disables affinity pinning. Some kernels may reject affinity changes; check the log. |
 | `progress` | `10` | Notification interval in percent. For example, `10` notifies every 10%; `5` notifies every 5%. Values are clamped to `1`-`100`. |
 | `test_only` | `0` | Set to `1` to verify the whole archive (RAR test mode / 7z test / ZIP CRC check) without writing anything: no staging directory, no install, no delete. Every queued archive is tested (auto-discovery does not stop after the first one). The result is logged as `test_result ...` and notified as `Archive test OK` or `Archive test FAILED`. |
-| `space_check` | `1` | Before extracting, the payload reads the archive headers, sums the unpacked size and compares it with the free space (`statvfs`) of `<extract_location>/.unrar-staging`. Needed space is unpacked size + 1% + 64 MiB. If space is short the archive is not extracted (`error=NO_SPACE`). Set to `0` to skip the check. If the size cannot be read (e.g. encrypted headers without password) or `statvfs` fails, the check is skipped and logged. |
+| `space_check` | `1` | Before extracting, the payload reads the archive headers, sums the unpacked size and compares it with the free space (`statvfs`) of `<extract_location>/.unrar-staging`. Needed space is unpacked size + 1% + 64 MiB. If space is short the archive is not extracted (`error=NO_SPACE`). Set to `0` to skip the check. If the size cannot be read (e.g. encrypted headers without password, or an entry stored with unknown size) or `statvfs` fails, the check is skipped and logged. Absurd header sizes saturate instead of wrapping around, so they fail the check. |
 | `cleanup_on_error` | `1` | When extraction or normalization fails, remove the partially extracted `<extract_location>/.unrar-staging` directory (and the resume state). The archive and existing `<TitleID>-app` folders are never touched. Set to `0` to keep the staging directory for debugging. With `resume=1`, *resumable* failures keep the staging directory regardless of this key; see [Resume](#resume-after-interruption). |
 | `resume` | `1` | Continue an interrupted extraction (payload killed, console turned off, out of space, missing volume, I/O error) instead of starting over. Files that were completely written are skipped on the next run. `0` restores the v2 behaviour (staging is always wiped before extracting). |
 | `resume_verify` | `0` | On resume, files already done are checked by size. Set to `1` to also re-read them and compare their CRC32 with the archive (slower, reads every finished file once). |
@@ -217,7 +219,10 @@ F	...
 ```
 
 - A file is journaled only after it is completely written, its CRC was verified by the engine, and it was `fsync`ed. The journal line itself is `fsync`ed too. A torn last line (power loss while writing it) is ignored; at worst that one file is extracted again.
-- On the next run the state is used only if it belongs to the same archive path **and** every volume recorded in `identity=` still has the same size and mtime (new volumes, e.g. a missing part copied later, are allowed). Otherwise it is discarded and extraction starts fresh.
+- On the next run the state is used only if it belongs to the same archive **and** every volume recorded in `identity=` still has the same size and mtime (new volumes, e.g. a missing part copied later, are allowed). The same archive at a different path (e.g. the USB drive came back as `/mnt/usb1` instead of `/mnt/usb0`) is accepted when the file name and the complete identity are identical. Otherwise the state is discarded and extraction starts fresh.
+- Member names that occur more than once in an archive are never skipped (the last copy must win), they are counted in `duplicate_names=`.
+- If the title was installed in the meantime (the `already_installed` precheck skips the archive), the stale staging and state are removed (`reason=already_installed`).
+- If `fsync` fails for a file it is not journaled (logged once as `resume fsync_failed`); if a journal write fails, journaling stops for this run (`resume journal_write_failed`). Both only make a later resume redo more work.
 - Every journaled file is checked in the staging dir (size; with `resume_verify=1` also CRC32). Files that fail the check are extracted again. The file that was being written when the payload died is never in the journal and is extracted again (overwritten).
 - If the interrupted archive is in the queue, it is moved to the front so it is finished first.
 - After a successful install the state file is deleted. `test_only=1` never reads or changes staging or state.
@@ -242,16 +247,19 @@ Errors that are detected before anything is written (missing volume / missing pa
 Log lines:
 
 ```text
-resume archive=/data/unrar/PPSA12345.rar state=found action=resume skipped_files=812 skipped_bytes=20132659200 skipped="18.75 GiB" rejected_files=0 journal_entries=812 verify=size state_path=/data/homebrew/.unrar-resume.state
+resume archive=/data/unrar/PPSA12345.rar state=found action=resume skipped_files=812 skipped_bytes=20132659200 skipped="18.75 GiB" rejected_files=0 journal_entries=812 verify=size state_path=/data/homebrew/.unrar-resume.state duplicate_names=0
 resume archive=... state=stale reason=archive_changed previous_archive=... action=discard skipped_files=0 skipped_bytes=0
 resume archive=... state=none action=fresh skipped_files=0 skipped_bytes=0
 resume archive=... action=all_files_done skipped_files=... skipped_bytes=...
 resume archive=... action=completed skipped_files=... skipped_bytes=... extracted_bytes=...
 resume queue_priority archive=... previous_position=3
 cleanup stage_path=... result=kept reason=resumable error=NO_SPACE why=extract_failed state_path=...
+resume archive=... state=stale reason=already_installed action=discard ...
+resume fsync_failed errno=5 file="PPSA12345/eboot.bin" action=not_journaled
+resume journal_write_failed errno=28 action=stop_journaling
 ```
 
-`reason=` for a stale state is `different_archive`, `archive_changed`, `staging_missing` or `unreadable_state`. A notification `Resume: <archive> | <n> file(s), <size> already done` is shown when a resume starts.
+`reason=` for a stale state is `different_archive`, `archive_changed`, `staging_missing`, `unreadable_state` or `already_installed`. A notification `Resume: <archive> | <n> file(s), <size> already done` is shown when a resume starts.
 
 ## Browser Progress Page
 
@@ -269,7 +277,7 @@ Endpoints (GET/HEAD only, everything else is `405`; unknown paths `404`):
 
 `state` is `starting`, `running` or `finished`; `phase` is `starting`, `reading_headers`, `testing`, `extracting`, `installing` or `done`.
 
-Design: the server is read-only and has no way to change anything. Extraction never waits on the network: the extraction thread only updates counters/strings under a short mutex. Each client gets its own short-lived thread (max 8 at once, then `503`) with 3 s socket timeouts, so slow or idle clients cannot block it. After the queue ends the page keeps answering for `web_linger` seconds (`state=finished`, final exit code and results), then the server is closed and the payload exits. The lock file is released before the linger, so a new payload run is not blocked; it just won't get the port until the old page has stopped (it then logs `web result=fail` and works without the page).
+Design: the server is read-only and has no way to change anything. Extraction never waits on the network: the extraction thread only updates counters/strings under a short mutex. Each client gets its own short-lived thread (max 8 at once, then `503`). A client must send its request line within 5 s in total (otherwise `408`; a request line over the buffer size gets `414`) and the response is abandoned after 10 s, so slow, idle or trickling clients cannot occupy the page. JSON is always valid UTF-8 (invalid bytes in file names are shown as U+FFFD). On exit the server closes all client connections and waits for their threads before the payload ends. After the queue ends the page keeps answering for `web_linger` seconds (`state=finished`, final exit code and results), then the server is closed and the payload exits. The lock file is released before the linger, so a new payload run is not blocked; it just won't get the port until the old page has stopped (it then logs `web result=fail` and works without the page).
 
 Log lines:
 
@@ -448,7 +456,7 @@ unrar_ps5.elf
 
 ## Host Tests
 
-`hosttest/` and `hosttest-v3/` (outside this source tree, in the build workspace) contain a Linux build of the payload logic (`-DPS5_HOST_TEST`, `src/ps5_host_shim.hpp`, `src/ps5_host_notify.c`) and integration tests that run it against real RAR5, 7z and ZIP archives (good, corrupt, password-protected, encrypted headers, missing volumes, unsafe paths). These files are not used by the PS5 build.
+`hosttest/`, `hosttest-v3/` and `hosttest-v3.1/` (outside this source tree, in the build workspace) contain a Linux build of the payload logic (`-DPS5_HOST_TEST`, `src/ps5_host_shim.hpp`, `src/ps5_host_notify.c`) and integration tests that run it against real RAR5, 7z and ZIP archives (good, corrupt, password-protected, encrypted headers, missing volumes, unsafe paths). These files are not used by the PS5 build.
 
 ## Third-Party Code
 

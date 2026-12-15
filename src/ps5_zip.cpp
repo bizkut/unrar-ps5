@@ -3,6 +3,7 @@
 #include "../miniz/miniz.h"
 
 #include <algorithm>
+#include <set>
 #include <cctype>
 #include <cerrno>
 #include <cstring>
@@ -224,6 +225,7 @@ bool GetZipInfo(const std::string &ArchivePath,Ps5ArchiveInfo &Info)
     return false;
 
   mz_uint Num=mz_zip_reader_get_num_files(&Zip);
+  std::set<std::string> Seen;
   for (mz_uint I=0;I<Num;I++)
   {
     mz_zip_archive_file_stat Stat;
@@ -231,7 +233,15 @@ bool GetZipInfo(const std::string &ArchivePath,Ps5ArchiveInfo &Info)
       continue;
     if (Stat.m_is_directory)
       continue;
-    Info.unpacked_bytes+=Stat.m_uncomp_size;
+    std::string Member;
+    bool IsDir=false;
+    if (NormalizeZipMember(ZipEntryName(Zip,I),Member,IsDir))
+    {
+      if (IsDir)
+        continue;
+      Ps5NoteMemberName(Seen,Info,Member);
+    }
+    Info.unpacked_bytes=Ps5SatAdd(Info.unpacked_bytes,Stat.m_uncomp_size);
     Info.files++;
     std::string Lower=ZipEntryName(Zip,I);
     for (size_t C=0;C<Lower.size();C++)
@@ -263,7 +273,7 @@ Ps5ArchiveResult RunZipExtract(const std::string &ArchivePath,const std::string 
   {
     mz_zip_archive_file_stat Stat;
     if (mz_zip_reader_file_stat(&Zip,I,&Stat) && !Stat.m_is_directory)
-      Total+=Stat.m_uncomp_size;
+      Total=Ps5SatAdd(Total,Stat.m_uncomp_size);
   }
 
   uint64_t Processed=0;
@@ -358,7 +368,11 @@ Ps5ArchiveResult RunZipExtract(const std::string &ArchivePath,const std::string 
     if (Writer.Fd>=0)
     {
       if (Ok && Writer.WriteErrno==0 && Ps5ResumeActive())
+      {
         Synced=fsync(Writer.Fd)==0;
+        if (!Synced)
+          Ps5ResumeSyncFailed(Member,errno);
+      }
       CloseRes=close(Writer.Fd);
       if (CloseRes!=0 && Writer.WriteErrno==0)
         Writer.WriteErrno=errno;

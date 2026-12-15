@@ -16,6 +16,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <set>
 #include <string>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -89,11 +90,55 @@ static bool MkdirAll7z(const std::string &Path)
   return true;
 }
 
-static UString AsciiToUString(const std::string &Value)
+// Decodes UTF-8 (config file encoding) to UString. Invalid bytes are taken
+// as Latin-1 so plain 8-bit input still round-trips. Code points above the
+// BMP are stored as UTF-16 surrogate pairs, which is what 7-Zip feeds into
+// the AES key derivation (UTF-16LE password bytes).
+static UString Utf8ToUString(const std::string &Value)
 {
   UString Out;
-  for (size_t I=0;I<Value.size();I++)
-    Out+=(wchar_t)(unsigned char)Value[I];
+  size_t I=0;
+  while (I<Value.size())
+  {
+    unsigned char C=(unsigned char)Value[I];
+    unsigned Cp=C;
+    size_t Len=1;
+    if (C>=0xc2 && C<=0xdf && I+1<Value.size() && (Value[I+1]&0xc0)==0x80)
+    {
+      Cp=((C&0x1f)<<6)|(Value[I+1]&0x3f);
+      Len=2;
+    }
+    else if (C>=0xe0 && C<=0xef && I+2<Value.size() && (Value[I+1]&0xc0)==0x80 && (Value[I+2]&0xc0)==0x80)
+    {
+      Cp=((C&0x0f)<<12)|((Value[I+1]&0x3f)<<6)|(Value[I+2]&0x3f);
+      Len=3;
+      if (Cp<0x800 || (Cp>=0xd800 && Cp<=0xdfff))
+      {
+        Cp=C;
+        Len=1;
+      }
+    }
+    else if (C>=0xf0 && C<=0xf4 && I+3<Value.size() && (Value[I+1]&0xc0)==0x80 &&
+             (Value[I+2]&0xc0)==0x80 && (Value[I+3]&0xc0)==0x80)
+    {
+      Cp=((C&0x07)<<18)|((Value[I+1]&0x3f)<<12)|((Value[I+2]&0x3f)<<6)|(Value[I+3]&0x3f);
+      Len=4;
+      if (Cp<0x10000 || Cp>0x10ffff)
+      {
+        Cp=C;
+        Len=1;
+      }
+    }
+    if (Cp>=0x10000)
+    {
+      Cp-=0x10000;
+      Out+=(wchar_t)(0xd800+(Cp>>10));
+      Out+=(wchar_t)(0xdc00+(Cp&0x3ff));
+    }
+    else
+      Out+=(wchar_t)Cp;
+    I+=Len;
+  }
   return Out;
 }
 
@@ -424,16 +469,22 @@ public:
     return Fd>=0;
   }
 
-  // Flushes data to disk (for the resume journal) and closes the file.
-  bool SyncAndClose()
+  // Optionally flushes data to disk (for the resume journal) and closes the
+  // file. Returns false if close() failed (data may be lost: write error).
+  // SyncErrno is set when the fsync failed (file is then not journaled).
+  bool Finish(bool Sync,int &SyncErrno,int &CloseErrno)
   {
+    SyncErrno=0;
+    CloseErrno=0;
     if (Fd<0)
-      return false;
-    bool Ok=fsync(Fd)==0;
-    if (close(Fd)!=0)
-      Ok=false;
+      return true;
+    if (Sync && fsync(Fd)!=0)
+      SyncErrno=errno;
+    int Res=close(Fd);
+    if (Res!=0)
+      CloseErrno=errno;
     Fd=-1;
-    return Ok;
+    return Res==0;
   }
 };
 
@@ -473,7 +524,7 @@ class COpenCallback Z7_final:
 public:
   COpenCallback(const std::string &ArchivePath,const std::string &PasswordUtf8):
     Folder(DirName7z(ArchivePath)),Name(BaseName7z(ArchivePath)),
-    Password(AsciiToUString(PasswordUtf8)),PasswordDefined(!PasswordUtf8.empty()),
+    Password(Utf8ToUString(PasswordUtf8)),PasswordDefined(!PasswordUtf8.empty()),
     PasswordRequested(false) {}
 
   std::string MissingVolume;
@@ -494,7 +545,7 @@ Z7_COM7F_IMF(COpenCallback::GetProperty(PROPID PropID,PROPVARIANT *Value))
 {
   NCOM::CPropVariant Prop;
   if (PropID==kpidName)
-    Prop=AsciiToUString(Name);
+    Prop=Utf8ToUString(Name);
   Prop.Detach(Value);
   return S_OK;
 }
@@ -549,10 +600,10 @@ class CExtractCallback Z7_final:
 public:
   CExtractCallback(IInArchive *ArchiveHandler,const std::string &Dest,
                    const std::string &PasswordUtf8,bool Test):
-    Archive(ArchiveHandler),DestPath(Dest),Password(AsciiToUString(PasswordUtf8)),
+    Archive(ArchiveHandler),DestPath(Dest),Password(Utf8ToUString(PasswordUtf8)),
     PasswordDefined(!PasswordUtf8.empty()),Total(0),LastOpResult(NExtract::NOperationResult::kOK),
     TestMode(Test),CurrentIndex((UInt32)(Int32)-1),FailedIndex((UInt32)(Int32)-1),
-    PasswordRequested(false),Completed(0),CreateFailed(false),CreateErrno(0),
+    PasswordRequested(false),Completed(0),CreateFailed(false),CreateErrno(0),UnsafePath(false),
     CurOutSpec(NULL),CurSize(0),CurCrc(0),CurHasCrc(false) {}
 
   int GetLastOpResult() const { return LastOpResult; }
@@ -564,6 +615,7 @@ public:
   UInt64 Completed;
   bool CreateFailed;
   int CreateErrno;
+  bool UnsafePath;
   std::string CreateFailedPath;
 
   // Current output file, kept alive until SetOperationResult so it can be
@@ -625,7 +677,11 @@ Z7_COM7F_IMF(CExtractCallback::GetStream(UInt32 Index,ISequentialOutStream **Out
   if (AskExtractMode!=NExtract::NAskMode::kExtract || TestMode)
     return S_OK;
   if (!IsSafeMemberPath(Member))
+  {
+    UnsafePath=true;
+    CreateFailedPath=Member;
     return E_FAIL;
+  }
 
   bool IsDir=false;
   NCOM::CPropVariant IsDirProp;
@@ -692,10 +748,24 @@ Z7_COM7F_IMF(CExtractCallback::PrepareOperation(Int32))
 
 Z7_COM7F_IMF(CExtractCallback::SetOperationResult(Int32 OpRes))
 {
-  if (OpRes==NExtract::NOperationResult::kOK && CurOutSpec!=NULL && !CurMember.empty())
+  if (CurOutSpec!=NULL)
   {
-    bool Synced=CurOutSpec->SyncAndClose();
-    if (Synced && Ps5ResumeActive())
+    bool Journal=OpRes==NExtract::NOperationResult::kOK && !CurMember.empty() && Ps5ResumeActive();
+    int SyncErrno=0,CloseErrno=0;
+    bool Closed=CurOutSpec->Finish(Journal,SyncErrno,CloseErrno);
+    if (!Closed && OpRes==NExtract::NOperationResult::kOK)
+    {
+      // Delayed write error reported by close(): the file is incomplete.
+      Ps5LastWriteErrno=CloseErrno;
+      FailedIndex=CurrentIndex;
+      CurOut.Release();
+      CurOutSpec=NULL;
+      CurMember.clear();
+      return E_FAIL;
+    }
+    if (Journal && SyncErrno!=0)
+      Ps5ResumeSyncFailed(CurMember,SyncErrno);
+    else if (Journal)
       Ps5ResumeFileDone(CurMember,CurFullPath,CurSize,CurCrc,CurHasCrc);
   }
   CurOut.Release();
@@ -857,6 +927,7 @@ bool Get7zInfo(const std::string &ArchivePath,const std::string &Password,Ps5Arc
     Archive->Close();
     return false;
   }
+  std::set<std::string> Seen;
   for (UInt32 I=0;I<Num;I++)
   {
     NCOM::CPropVariant DirProp;
@@ -865,8 +936,11 @@ bool Get7zInfo(const std::string &ArchivePath,const std::string &Password,Ps5Arc
       continue;
     NCOM::CPropVariant SizeProp;
     if (Archive->GetProperty(I,kpidSize,&SizeProp)==S_OK && SizeProp.vt==VT_UI8)
-      Info.unpacked_bytes+=SizeProp.uhVal.QuadPart;
+      Info.unpacked_bytes=Ps5SatAdd(Info.unpacked_bytes,SizeProp.uhVal.QuadPart);
+    else
+      Info.size_unknown=true;
     Info.files++;
+    Ps5NoteMemberName(Seen,Info,ItemPath7z(Archive,I));
     std::string Path=ToLowerAscii7z(ItemPath7z(Archive,I));
     if (Path=="sce_sys/param.json" ||
         (Path.size()>19 && Path.compare(Path.size()-19,19,"/sce_sys/param.json")==0))
@@ -980,6 +1054,11 @@ Ps5ArchiveResult Run7zExtract(const std::string &ArchivePath,
   {
     if (ExtractResult==E_OUTOFMEMORY)
       Result.SetError(PS5E_NO_MEMORY,"out of memory");
+    else if (ExtractCallbackSpec->UnsafePath)
+    {
+      Result.SetError(PS5E_BAD_ARCHIVE,"unsafe path in 7z (absolute or ..)");
+      Result.failed_file=ExtractCallbackSpec->CreateFailedPath;
+    }
     else if (ExtractCallbackSpec->PasswordRequested && Password.empty())
       Result.SetError(PS5E_MISSING_PASSWORD,"file is encrypted, set archive_password=");
     else if (Ps5LastWriteErrno==ENOSPC || ExtractCallbackSpec->CreateErrno==ENOSPC)

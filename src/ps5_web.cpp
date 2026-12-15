@@ -16,8 +16,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <deque>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -61,13 +64,20 @@ struct StatusData
   unsigned archive_seq;
 };
 
-StatusData Status;
+// Allocated once and intentionally never freed: a client thread that is
+// still finishing while the process exits must never see destroyed strings.
+StatusData &Status=*new StatusData();
 std::atomic<uint64_t> EngineBytes(0);
 std::atomic<int> EnginePercent(0);
 std::atomic<uint64_t> SpeedBps(0);
 
 std::atomic<bool> StopFlag(false);
 std::atomic<int> ActiveClients(0);
+// Sockets of the client threads, so Ps5WebStop can shut them down.
+pthread_mutex_t ClientMutex=PTHREAD_MUTEX_INITIALIZER;
+int ClientFds[MAX_CLIENTS]={-1,-1,-1,-1,-1,-1,-1,-1};
+const int REQUEST_DEADLINE_MS=5000;   // whole request must arrive within 5 s
+const int RESPONSE_DEADLINE_MS=10000; // whole response must be sent within 10 s
 std::atomic<bool> Running(false);
 int ListenFd=-1;
 pthread_t ServerThread;
@@ -85,6 +95,34 @@ struct Lock
   ~Lock() { pthread_mutex_unlock(&StatusMutex); }
 };
 
+// Length of a valid UTF-8 sequence starting at In[I], 0 if invalid.
+size_t Utf8SeqLen(const std::string &In,size_t I)
+{
+  unsigned char C=(unsigned char)In[I];
+  size_t Len=0;
+  unsigned Min=0;
+  if (C>=0xc2 && C<=0xdf) { Len=2; Min=0x80; }
+  else if (C>=0xe0 && C<=0xef) { Len=3; Min=0x800; }
+  else if (C>=0xf0 && C<=0xf4) { Len=4; Min=0x10000; }
+  else return 0;
+  if (I+Len>In.size())
+    return 0;
+  unsigned Cp=C&(0xff>>(Len+1));
+  for (size_t K=1;K<Len;K++)
+  {
+    unsigned char D=(unsigned char)In[I+K];
+    if ((D&0xc0)!=0x80)
+      return 0;
+    Cp=(Cp<<6)|(D&0x3f);
+  }
+  if (Cp<Min || Cp>0x10ffff || (Cp>=0xd800 && Cp<=0xdfff))
+    return 0;
+  return Len;
+}
+
+// JSON string escaping. File names come from archives and may contain
+// quotes, backslashes, control characters or invalid UTF-8 (e.g. CP437 ZIP
+// names); invalid bytes become U+FFFD so the output is always valid JSON.
 std::string JsonEscape(const std::string &In)
 {
   std::string Out;
@@ -92,6 +130,18 @@ std::string JsonEscape(const std::string &In)
   for (size_t I=0;I<In.size();I++)
   {
     unsigned char C=(unsigned char)In[I];
+    if (C>=0x80)
+    {
+      size_t Len=Utf8SeqLen(In,I);
+      if (Len==0)
+        Out+="\\ufffd";
+      else
+      {
+        Out.append(In,I,Len);
+        I+=Len-1;
+      }
+      continue;
+    }
     switch(C)
     {
       case '"': Out+="\\\""; break;
@@ -100,7 +150,7 @@ std::string JsonEscape(const std::string &In)
       case '\r': Out+="\\r"; break;
       case '\t': Out+="\\t"; break;
       default:
-        if (C<0x20)
+        if (C<0x20 || C==0x7f)
         {
           char Buf[8];
           snprintf(Buf,sizeof(Buf),"\\u%04x",C);
@@ -220,7 +270,7 @@ const char IndexHtml[]=
 "st();lg();setInterval(st,1000);setInterval(lg,2000);"
 "</script></body></html>";
 
-bool SendAll(int Fd,const char *Data,size_t Len)
+bool SendAll(int Fd,const char *Data,size_t Len,uint64_t Deadline)
 {
   int Flags=0;
 #ifdef MSG_NOSIGNAL
@@ -228,6 +278,8 @@ bool SendAll(int Fd,const char *Data,size_t Len)
 #endif
   while (Len>0)
   {
+    if (NowMsW()>Deadline || StopFlag.load())
+      return false; // slow reader: give up (each send() also has a 3 s timeout)
     ssize_t N=send(Fd,Data,Len,Flags);
     if (N<0)
     {
@@ -245,13 +297,14 @@ bool SendAll(int Fd,const char *Data,size_t Len)
 
 void SendResponse(int Fd,int Code,const char *CodeText,const char *Type,const std::string &Body,bool Head)
 {
+  uint64_t Deadline=NowMsW()+RESPONSE_DEADLINE_MS;
   char Hdr[512];
   int N=snprintf(Hdr,sizeof(Hdr),
     "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %lu\r\n"
     "Cache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
     Code,CodeText,Type,(unsigned long)Body.size());
-  if (N>0 && SendAll(Fd,Hdr,(size_t)N) && !Head)
-    SendAll(Fd,Body.data(),Body.size());
+  if (N>0 && N<(int)sizeof(Hdr) && SendAll(Fd,Hdr,(size_t)N,Deadline) && !Head)
+    SendAll(Fd,Body.data(),Body.size(),Deadline);
 }
 
 void SetSockTimeouts(int Fd,int Seconds)
@@ -272,9 +325,24 @@ void HandleClient(int Fd)
   SetSockTimeouts(Fd,3);
   char Buf[2048];
   size_t Got=0;
-  // Read until end of request line/headers (or buffer full / timeout).
+  uint64_t Deadline=NowMsW()+REQUEST_DEADLINE_MS;
+  // Read until end of request line/headers (or buffer full / timeout). The
+  // overall deadline stops "slowloris" clients that trickle bytes forever.
   while (Got<sizeof(Buf)-1)
   {
+    uint64_t Now=NowMsW();
+    if (Now>=Deadline || StopFlag.load())
+      break;
+    struct pollfd P;
+    P.fd=Fd;
+    P.events=POLLIN;
+    P.revents=0;
+    int Wait=(int)std::min<uint64_t>(Deadline-Now,250);
+    int R=poll(&P,1,Wait);
+    if (R<0 && errno==EINTR)
+      continue;
+    if (R<=0)
+      continue;
     ssize_t N=recv(Fd,Buf+Got,sizeof(Buf)-1-Got,0);
     if (N<=0)
       break;
@@ -286,6 +354,13 @@ void HandleClient(int Fd)
   Buf[Got]=0;
   if (Got==0)
     return;
+  if (strchr(Buf,'\n')==NULL)
+  {
+    // No complete request line within the deadline / 2 KiB.
+    SendResponse(Fd,Got>=sizeof(Buf)-1 ? 414:408,Got>=sizeof(Buf)-1 ? "URI Too Long":"Request Timeout",
+                 "text/plain","bad request\n",false);
+    return;
+  }
 
   char Method[8]={0};
   char Path[256]={0};
@@ -318,12 +393,43 @@ void HandleClient(int Fd)
 
 void *ClientThread(void *Arg)
 {
-  int Fd=(int)(intptr_t)Arg;
+  int Slot=(int)(intptr_t)Arg;
+  pthread_mutex_lock(&ClientMutex);
+  int Fd=ClientFds[Slot];
+  pthread_mutex_unlock(&ClientMutex);
   HandleClient(Fd);
+  // Release the slot before closing so Ps5WebStop never shuts down a reused
+  // descriptor number.
+  pthread_mutex_lock(&ClientMutex);
+  ClientFds[Slot]=-1;
+  pthread_mutex_unlock(&ClientMutex);
   shutdown(Fd,SHUT_RDWR);
   close(Fd);
   ActiveClients--;
   return NULL;
+}
+
+int TakeClientSlot(int Fd)
+{
+  pthread_mutex_lock(&ClientMutex);
+  int Slot=-1;
+  for (int I=0;I<MAX_CLIENTS;I++)
+    if (ClientFds[I]<0)
+    {
+      ClientFds[I]=Fd;
+      Slot=I;
+      break;
+    }
+  pthread_mutex_unlock(&ClientMutex);
+  return Slot;
+}
+
+void SetBlocking(int Fd,bool Blocking)
+{
+  int Fl=fcntl(Fd,F_GETFL,0);
+  if (Fl<0)
+    return;
+  fcntl(Fd,F_SETFL,Blocking ? (Fl & ~O_NONBLOCK):(Fl | O_NONBLOCK));
 }
 
 void SampleSpeed()
@@ -376,13 +482,26 @@ void *ServerMain(void *)
     }
     if (R<=0 || (P.revents & POLLIN)==0)
       continue;
+    // The listening socket is non-blocking: a client that disconnects
+    // between poll() and accept() cannot block this thread (and Ps5WebStop).
     int Fd=accept(ListenFd,NULL,NULL);
     if (Fd<0)
       continue;
-    if (ActiveClients.load()>=MAX_CLIENTS)
+    // FreeBSD (PS5) accept() inherits O_NONBLOCK from the listener; the
+    // client code relies on blocking sockets with SO_RCVTIMEO/SO_SNDTIMEO.
+    SetBlocking(Fd,true);
+    int Slot=TakeClientSlot(Fd);
+    if (Slot<0)
     {
-      SetSockTimeouts(Fd,1);
-      SendResponse(Fd,503,"Busy","text/plain","busy\n",false);
+      static const char Busy[]="HTTP/1.1 503 Busy\r\nContent-Length: 5\r\nConnection: close\r\n\r\nbusy\n";
+      int Flags=0;
+#ifdef MSG_NOSIGNAL
+      Flags|=MSG_NOSIGNAL;
+#endif
+#ifdef MSG_DONTWAIT
+      Flags|=MSG_DONTWAIT;
+#endif
+      (void)!send(Fd,Busy,sizeof(Busy)-1,Flags);
       close(Fd);
       continue;
     }
@@ -391,11 +510,14 @@ void *ServerMain(void *)
     pthread_attr_t Attr;
     pthread_attr_init(&Attr);
     pthread_attr_setdetachstate(&Attr,PTHREAD_CREATE_DETACHED);
-    pthread_attr_setstacksize(&Attr,128*1024);
-    if (pthread_create(&T,&Attr,ClientThread,(void *)(intptr_t)Fd)!=0)
+    pthread_attr_setstacksize(&Attr,256*1024);
+    if (pthread_create(&T,&Attr,ClientThread,(void *)(intptr_t)Slot)!=0)
     {
-      // Fall back to serving inline.
-      HandleClient(Fd);
+      // No thread available: refuse instead of serving inline (a slow client
+      // would otherwise stall the accept loop).
+      pthread_mutex_lock(&ClientMutex);
+      ClientFds[Slot]=-1;
+      pthread_mutex_unlock(&ClientMutex);
       close(Fd);
       ActiveClients--;
     }
@@ -429,6 +551,27 @@ std::string DetectLocalIp()
     }
   }
   close(S);
+  if (!Ip.empty())
+    return Ip;
+  // No default route (e.g. LAN without gateway): first up, non-loopback IPv4.
+  struct ifaddrs *List=NULL;
+  if (getifaddrs(&List)==0)
+  {
+    for (struct ifaddrs *A=List;A!=NULL;A=A->ifa_next)
+    {
+      if (A->ifa_addr==NULL || A->ifa_addr->sa_family!=AF_INET)
+        continue;
+      if ((A->ifa_flags & IFF_UP)==0 || (A->ifa_flags & IFF_LOOPBACK)!=0)
+        continue;
+      char Buf[INET_ADDRSTRLEN];
+      if (inet_ntop(AF_INET,&((struct sockaddr_in *)A->ifa_addr)->sin_addr,Buf,sizeof(Buf))!=NULL)
+      {
+        Ip=Buf;
+        break;
+      }
+    }
+    freeifaddrs(List);
+  }
   return Ip;
 }
 
@@ -572,6 +715,7 @@ bool Ps5WebStart(int Port,std::string &Url,std::string &Error)
     close(Fd);
     return false;
   }
+  SetBlocking(Fd,false);
   ListenFd=Fd;
   StopFlag=false;
   if (pthread_create(&ServerThread,NULL,ServerMain,NULL)!=0)
@@ -590,7 +734,7 @@ bool Ps5WebStart(int Port,std::string &Url,std::string &Error)
     Lock L;
     Status.url=Url;
   }
-  return !Ip.empty() || true;
+  return true;
 }
 
 void Ps5WebStop()
@@ -601,9 +745,15 @@ void Ps5WebStop()
   pthread_join(ServerThread,NULL);
   close(ListenFd);
   ListenFd=-1;
-  // Give in-flight client threads a moment to finish (they have 3 s timeouts).
-  for (int I=0;I<40 && ActiveClients.load()>0;I++)
-    usleep(100*1000);
+  // Wake up client threads blocked in recv()/send() and wait for them, so no
+  // client thread is still running when the payload exits.
+  pthread_mutex_lock(&ClientMutex);
+  for (int I=0;I<MAX_CLIENTS;I++)
+    if (ClientFds[I]>=0)
+      shutdown(ClientFds[I],SHUT_RDWR);
+  pthread_mutex_unlock(&ClientMutex);
+  for (int I=0;I<100 && ActiveClients.load()>0;I++)
+    usleep(50*1000);
   Running=false;
 }
 

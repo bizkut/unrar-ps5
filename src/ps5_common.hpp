@@ -6,6 +6,7 @@
 // log can be matched against UnRAR documentation. Payload-only conditions
 // (NO_SPACE, NO_FILES, ...) use erar=0.
 
+#include <set>
 #include <string>
 #include <stdint.h>
 
@@ -131,9 +132,24 @@ struct Ps5ArchiveInfo
   uint64_t unpacked_bytes;
   uint64_t files;
   bool has_param_json;       // Contains */sce_sys/param.json (ZIP precheck).
+  bool size_unknown;         // Some entry has no stored size (RAR5 "unknown size").
+  std::set<std::string> dup_names; // Member paths present more than once.
   Ps5ArchiveResult open;     // Error from the info pass, if any.
-  Ps5ArchiveInfo():known(false),unpacked_bytes(0),files(0),has_param_json(false) {}
+  Ps5ArchiveInfo():known(false),unpacked_bytes(0),files(0),has_param_json(false),size_unknown(false) {}
 };
+
+// Saturating add for size sums from untrusted archive headers.
+static inline uint64_t Ps5SatAdd(uint64_t A,uint64_t B)
+{
+  return A>UINT64_MAX-B ? UINT64_MAX:A+B;
+}
+
+// Remembers a member path; records it in Info.dup_names when seen before.
+static inline void Ps5NoteMemberName(std::set<std::string> &Seen,Ps5ArchiveInfo &Info,const std::string &Name)
+{
+  if (!Seen.insert(Name).second)
+    Info.dup_names.insert(Name);
+}
 
 // Set by output streams when a write fails with ENOSPC.
 extern int Ps5LastWriteErrno;
@@ -148,6 +164,9 @@ bool Ps5ResumeShouldSkip(const std::string &RelPath);
 void Ps5ResumeFileDone(const std::string &RelPath,const std::string &AbsPath,
                        uint64_t Size,uint32_t Crc,bool HasCrc);
 bool Ps5ResumeActive();
+// Called when a finished file could not be fsynced: it is not journaled
+// (resume would re-extract it). Logged once per archive.
+void Ps5ResumeSyncFailed(const std::string &RelPath,int Errno);
 
 // ---- Status for the web page (implemented in ps5_web.cpp) ----
 void Ps5StatusAddBytes(uint64_t Count);      // RAR: produced bytes.
