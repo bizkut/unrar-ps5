@@ -433,7 +433,10 @@ Z7_COM7F_IMF(CPosixOutStream::Write(const void *Data,UInt32 SizeToWrite,UInt32 *
     return S_OK;
   ssize_t Written=write(Fd,Data,SizeToWrite);
   if (Written<0)
+  {
+    Ps5LastWriteErrno=errno;
     return ErrnoToHresult();
+  }
   if (ProcessedSize)
     *ProcessedSize=(UInt32)Written;
   return S_OK;
@@ -458,9 +461,11 @@ class COpenCallback Z7_final:
 public:
   COpenCallback(const std::string &ArchivePath,const std::string &PasswordUtf8):
     Folder(DirName7z(ArchivePath)),Name(BaseName7z(ArchivePath)),
-    Password(AsciiToUString(PasswordUtf8)),PasswordDefined(!PasswordUtf8.empty()) {}
+    Password(AsciiToUString(PasswordUtf8)),PasswordDefined(!PasswordUtf8.empty()),
+    PasswordRequested(false) {}
 
   std::string MissingVolume;
+  bool PasswordRequested;
 };
 
 Z7_COM7F_IMF(COpenCallback::SetTotal(const UInt64 *,const UInt64 *))
@@ -504,6 +509,7 @@ Z7_COM7F_IMF(COpenCallback::GetStream(const wchar_t *NameW,IInStream **InStream)
 
 Z7_COM7F_IMF(COpenCallback::CryptoGetTextPassword(BSTR *OutPassword))
 {
+  PasswordRequested=true;
   if (!PasswordDefined)
     return E_ABORT;
   return StringToBstr(Password,OutPassword);
@@ -530,11 +536,22 @@ class CExtractCallback Z7_final:
 
 public:
   CExtractCallback(IInArchive *ArchiveHandler,const std::string &Dest,
-                   const std::string &PasswordUtf8):
+                   const std::string &PasswordUtf8,bool Test):
     Archive(ArchiveHandler),DestPath(Dest),Password(AsciiToUString(PasswordUtf8)),
-    PasswordDefined(!PasswordUtf8.empty()),Total(0),LastOpResult(NExtract::NOperationResult::kOK) {}
+    PasswordDefined(!PasswordUtf8.empty()),Total(0),LastOpResult(NExtract::NOperationResult::kOK),
+    TestMode(Test),CurrentIndex((UInt32)(Int32)-1),FailedIndex((UInt32)(Int32)-1),
+    PasswordRequested(false),Completed(0),CreateFailed(false),CreateErrno(0) {}
 
   int GetLastOpResult() const { return LastOpResult; }
+
+  bool TestMode;
+  UInt32 CurrentIndex;
+  UInt32 FailedIndex;
+  bool PasswordRequested;
+  UInt64 Completed;
+  bool CreateFailed;
+  int CreateErrno;
+  std::string CreateFailedPath;
 };
 
 Z7_COM7F_IMF(CExtractCallback::SetTotal(UInt64 TotalValue))
@@ -545,6 +562,8 @@ Z7_COM7F_IMF(CExtractCallback::SetTotal(UInt64 TotalValue))
 
 Z7_COM7F_IMF(CExtractCallback::SetCompleted(const UInt64 *CompleteValue))
 {
+  if (CompleteValue)
+    Completed=*CompleteValue;
   if (CompleteValue && Total>0)
   {
     UInt64 Percent=(*CompleteValue)*100/Total;
@@ -557,7 +576,8 @@ Z7_COM7F_IMF(CExtractCallback::GetStream(UInt32 Index,ISequentialOutStream **Out
                                          Int32 AskExtractMode))
 {
   *OutStream=NULL;
-  if (AskExtractMode!=NExtract::NAskMode::kExtract)
+  CurrentIndex=Index;
+  if (AskExtractMode!=NExtract::NAskMode::kExtract || TestMode)
     return S_OK;
 
   NCOM::CPropVariant Prop;
@@ -584,17 +604,32 @@ Z7_COM7F_IMF(CExtractCallback::GetStream(UInt32 Index,ISequentialOutStream **Out
   std::string FullPath=JoinPath7z(DestPath,Member);
   if (IsDir)
   {
-    return MkdirAll7z(FullPath) ? S_OK:E_FAIL;
+    if (MkdirAll7z(FullPath))
+      return S_OK;
+    CreateFailed=true;
+    CreateErrno=errno;
+    CreateFailedPath=Member;
+    return E_FAIL;
   }
 
   std::string Parent=DirName7z(FullPath);
   if (!MkdirAll7z(Parent))
+  {
+    CreateFailed=true;
+    CreateErrno=errno;
+    CreateFailedPath=Member;
     return E_FAIL;
+  }
 
   CPosixOutStream *StreamSpec=new CPosixOutStream;
   CMyComPtr<ISequentialOutStream> Stream=StreamSpec;
   if (!StreamSpec->Create(FullPath))
+  {
+    CreateFailed=true;
+    CreateErrno=errno;
+    CreateFailedPath=Member;
     return ErrnoToHresult();
+  }
 
   *OutStream=Stream.Detach();
   return S_OK;
@@ -608,53 +643,31 @@ Z7_COM7F_IMF(CExtractCallback::PrepareOperation(Int32))
 Z7_COM7F_IMF(CExtractCallback::SetOperationResult(Int32 OpRes))
 {
   if (OpRes!=NExtract::NOperationResult::kOK)
+  {
+    if (LastOpResult==NExtract::NOperationResult::kOK)
+      FailedIndex=CurrentIndex;
     LastOpResult=OpRes;
+  }
   return S_OK;
 }
 
-Z7_COM7F_IMF(CExtractCallback::ReportExtractResult(UInt32,UInt32,Int32 OpRes))
+Z7_COM7F_IMF(CExtractCallback::ReportExtractResult(UInt32 IndexType,UInt32 Index,Int32 OpRes))
 {
   if (OpRes!=NExtract::NOperationResult::kOK)
+  {
+    if (LastOpResult==NExtract::NOperationResult::kOK && IndexType==NEventIndexType::kInArcIndex)
+      FailedIndex=Index;
     LastOpResult=OpRes;
+  }
   return S_OK;
 }
 
 Z7_COM7F_IMF(CExtractCallback::CryptoGetTextPassword(BSTR *OutPassword))
 {
+  PasswordRequested=true;
   if (!PasswordDefined)
     return E_ABORT;
   return StringToBstr(Password,OutPassword);
-}
-
-static const char *OperationResultReason(int OpRes)
-{
-  switch(OpRes)
-  {
-    case NExtract::NOperationResult::kUnsupportedMethod: return "unsupported 7z method";
-    case NExtract::NOperationResult::kDataError: return "7z data or password error";
-    case NExtract::NOperationResult::kCRCError: return "checksum or password error";
-    case NExtract::NOperationResult::kUnavailable: return "missing 7z volume or unavailable data";
-    case NExtract::NOperationResult::kUnexpectedEnd: return "missing 7z volume or unexpected end";
-    case NExtract::NOperationResult::kDataAfterEnd: return "7z data after end";
-    case NExtract::NOperationResult::kIsNotArc: return "not a 7z archive";
-    case NExtract::NOperationResult::kHeadersError: return "7z headers error";
-    case NExtract::NOperationResult::kWrongPassword: return "bad password";
-  }
-  return "7z extraction error";
-}
-
-static RAR_EXIT OperationResultCode(int OpRes)
-{
-  switch(OpRes)
-  {
-    case NExtract::NOperationResult::kUnsupportedMethod: return RARX_FATAL;
-    case NExtract::NOperationResult::kCRCError:
-    case NExtract::NOperationResult::kWrongPassword:
-    case NExtract::NOperationResult::kDataError: return RARX_CRC;
-    case NExtract::NOperationResult::kUnavailable:
-    case NExtract::NOperationResult::kUnexpectedEnd: return RARX_OPEN;
-    default: return RARX_FATAL;
-  }
 }
 
 static void Set7zProperties(IInArchive *Archive,uint Threads)
@@ -675,16 +688,43 @@ static void Set7zProperties(IInArchive *Archive,uint Threads)
   }
 }
 
-SevenZExtractResult Run7zExtract(const std::string &ArchivePath,
-                                 const std::string &DestPath,
-                                 const std::string &Password,
-                                 uint Threads)
+static std::string ItemPath7z(IInArchive *Archive,UInt32 Index)
 {
-  SevenZExtractResult Result;
-  Result.code=RARX_FATAL;
-  Result.reason="7z extraction error";
+  if (Index==(UInt32)(Int32)-1)
+    return std::string();
+  NCOM::CPropVariant Prop;
+  if (Archive->GetProperty(Index,kpidPath,&Prop)!=S_OK || Prop.vt!=VT_BSTR)
+    return std::string();
+  return NormalizeMemberPath(BstrToUtf8(Prop.bstrVal));
+}
 
-  CMyComPtr<IInArchive> Archive=new NArchive::N7z::CHandler;
+static bool ItemEncrypted7z(IInArchive *Archive,UInt32 Index)
+{
+  if (Index==(UInt32)(Int32)-1)
+    return false;
+  NCOM::CPropVariant Prop;
+  if (Archive->GetProperty(Index,kpidEncrypted,&Prop)!=S_OK || Prop.vt!=VT_BOOL)
+    return false;
+  return Prop.boolVal!=VARIANT_FALSE;
+}
+
+static bool AnyItemEncrypted7z(IInArchive *Archive)
+{
+  UInt32 Num=0;
+  if (Archive->GetNumberOfItems(&Num)!=S_OK)
+    return false;
+  for (UInt32 I=0;I<Num;I++)
+    if (ItemEncrypted7z(Archive,I))
+      return true;
+  return false;
+}
+
+// Opens a 7z archive (single file or .7z.001 multipart). On failure fills
+// Result with a classified error.
+static bool Open7z(const std::string &ArchivePath,const std::string &Password,uint Threads,
+                   CMyComPtr<IInArchive> &Archive,Ps5ArchiveResult &Result)
+{
+  Archive=new NArchive::N7z::CHandler;
   Set7zProperties(Archive,Threads);
 
   CMyComPtr<IInStream> InStream;
@@ -696,17 +736,15 @@ SevenZExtractResult Run7zExtract(const std::string &ArchivePath,
     CMyComPtr<IInStream> Temp=VolumeStreamSpec;
     if (!VolumeStreamSpec->Open(ArchivePath))
     {
-      Result.code=RARX_OPEN;
-      Result.reason="missing 7z volume or open error";
+      Result.SetError(PS5E_MISSING_VOLUME,"cannot open first 7z volume");
       Result.missing_volume=ArchivePath;
-      return Result;
+      return false;
     }
     if (!VolumeStreamSpec->MissingVolume.empty())
     {
-      Result.code=RARX_OPEN;
-      Result.reason="missing 7z volume or open error";
+      Result.SetError(PS5E_MISSING_VOLUME,"missing 7z volume");
       Result.missing_volume=VolumeStreamSpec->MissingVolume;
-      return Result;
+      return false;
     }
     InStream=Temp;
   }
@@ -716,9 +754,8 @@ SevenZExtractResult Run7zExtract(const std::string &ArchivePath,
     CMyComPtr<IInStream> Temp=FileStreamSpec;
     if (!FileStreamSpec->Open(ArchivePath))
     {
-      Result.code=RARX_OPEN;
-      Result.reason="open error";
-      return Result;
+      Result.SetError(PS5E_READ,"cannot open archive file");
+      return false;
     }
     InStream=Temp;
   }
@@ -729,42 +766,160 @@ SevenZExtractResult Run7zExtract(const std::string &ArchivePath,
   HRESULT OpenResult=Archive->Open(InStream,&ScanSize,OpenCallback);
   if (OpenResult!=S_OK)
   {
-    Result.code=OpenResult==E_OUTOFMEMORY ? RARX_MEMORY:RARX_OPEN;
-    Result.reason=OpenResult==E_OUTOFMEMORY ? "out of memory":"missing 7z volume or open error";
-    if (VolumeStreamSpec && !VolumeStreamSpec->MissingVolume.empty())
-      Result.missing_volume=VolumeStreamSpec->MissingVolume;
+    if (OpenResult==E_OUTOFMEMORY)
+      Result.SetError(PS5E_NO_MEMORY,"out of memory");
+    else if (OpenCallbackSpec->PasswordRequested && Password.empty())
+      Result.SetError(PS5E_MISSING_PASSWORD,"archive headers are encrypted, set archive_password=");
+    else if (OpenCallbackSpec->PasswordRequested)
+      Result.SetError(PS5E_BAD_PASSWORD,"wrong password (cannot decrypt 7z headers)");
     else if (!OpenCallbackSpec->MissingVolume.empty())
+    {
+      Result.SetError(PS5E_MISSING_VOLUME,"missing 7z volume");
       Result.missing_volume=OpenCallbackSpec->MissingVolume;
-    return Result;
+    }
+    else
+      Result.SetError(PS5E_BAD_ARCHIVE,"not a 7z archive, truncated or broken headers");
+    return false;
   }
+  return true;
+}
 
-  CExtractCallback *ExtractCallbackSpec=new CExtractCallback(Archive,DestPath,Password);
+bool Get7zInfo(const std::string &ArchivePath,const std::string &Password,Ps5ArchiveInfo &Info)
+{
+  Info=Ps5ArchiveInfo();
+  CMyComPtr<IInArchive> Archive;
+  if (!Open7z(ArchivePath,Password,0,Archive,Info.open))
+    return false;
+
+  UInt32 Num=0;
+  if (Archive->GetNumberOfItems(&Num)!=S_OK)
+  {
+    Info.open.SetError(PS5E_BAD_ARCHIVE,"cannot read 7z item list");
+    Archive->Close();
+    return false;
+  }
+  for (UInt32 I=0;I<Num;I++)
+  {
+    NCOM::CPropVariant DirProp;
+    if (Archive->GetProperty(I,kpidIsDir,&DirProp)==S_OK && DirProp.vt==VT_BOOL &&
+        DirProp.boolVal!=VARIANT_FALSE)
+      continue;
+    NCOM::CPropVariant SizeProp;
+    if (Archive->GetProperty(I,kpidSize,&SizeProp)==S_OK && SizeProp.vt==VT_UI8)
+      Info.unpacked_bytes+=SizeProp.uhVal.QuadPart;
+    Info.files++;
+    std::string Path=ToLowerAscii7z(ItemPath7z(Archive,I));
+    if (Path=="sce_sys/param.json" ||
+        (Path.size()>19 && Path.compare(Path.size()-19,19,"/sce_sys/param.json")==0))
+      Info.has_param_json=true;
+  }
+  Info.known=true;
+  Info.open.SetSuccess();
+  Archive->Close();
+  return true;
+}
+
+static void ClassifyOpResult(int OpRes,bool Encrypted,bool PasswordDefined,Ps5ArchiveResult &Result)
+{
+  switch(OpRes)
+  {
+    case NExtract::NOperationResult::kUnsupportedMethod:
+      Result.SetError(PS5E_UNKNOWN_FORMAT,"unsupported 7z compression method");
+      break;
+    case NExtract::NOperationResult::kWrongPassword:
+      Result.SetError(PS5E_BAD_PASSWORD,"wrong password");
+      break;
+    case NExtract::NOperationResult::kCRCError:
+    case NExtract::NOperationResult::kDataError:
+      if (Encrypted && !PasswordDefined)
+        Result.SetError(PS5E_MISSING_PASSWORD,"file is encrypted, set archive_password=");
+      else if (Encrypted)
+        Result.SetError(PS5E_BAD_DATA,OpRes==NExtract::NOperationResult::kCRCError ?
+                        "CRC error in encrypted file (wrong password or corrupt data)" :
+                        "data error in encrypted file (wrong password or corrupt data)");
+      else
+        Result.SetError(PS5E_BAD_DATA,OpRes==NExtract::NOperationResult::kCRCError ?
+                        "CRC error (corrupt data)":"data error (corrupt data)");
+      break;
+    case NExtract::NOperationResult::kUnavailable:
+      Result.SetError(PS5E_MISSING_VOLUME,"data unavailable (missing volume)");
+      break;
+    case NExtract::NOperationResult::kUnexpectedEnd:
+      Result.SetError(PS5E_BAD_ARCHIVE,"unexpected end of archive (truncated or missing volume)");
+      break;
+    case NExtract::NOperationResult::kDataAfterEnd:
+      Result.SetError(PS5E_BAD_ARCHIVE,"data after end of archive");
+      break;
+    case NExtract::NOperationResult::kIsNotArc:
+      Result.SetError(PS5E_BAD_ARCHIVE,"not a 7z archive");
+      break;
+    case NExtract::NOperationResult::kHeadersError:
+      Result.SetError(PS5E_BAD_ARCHIVE,"7z headers error");
+      break;
+    default:
+      Result.SetError(PS5E_UNKNOWN,"7z extraction error");
+      break;
+  }
+}
+
+Ps5ArchiveResult Run7zExtract(const std::string &ArchivePath,
+                              const std::string &DestPath,
+                              const std::string &Password,
+                              uint Threads,bool TestOnly)
+{
+  Ps5ArchiveResult Result;
+  Result.SetError(PS5E_UNKNOWN,"7z extraction error");
+  Ps5LastWriteErrno=0;
+
+  CMyComPtr<IInArchive> Archive;
+  if (!Open7z(ArchivePath,Password,Threads,Archive,Result))
+    return Result;
+
+  CExtractCallback *ExtractCallbackSpec=new CExtractCallback(Archive,DestPath,Password,TestOnly);
   CMyComPtr<IArchiveExtractCallback> ExtractCallback=ExtractCallbackSpec;
-  HRESULT ExtractResult=Archive->Extract(NULL,(UInt32)(Int32)-1,false,ExtractCallback);
+  HRESULT ExtractResult=Archive->Extract(NULL,(UInt32)(Int32)-1,TestOnly ? 1:0,ExtractCallback);
+  Result.processed_bytes=ExtractCallbackSpec->Completed;
+
+  UInt32 FailedIndex=ExtractCallbackSpec->FailedIndex;
+  if (FailedIndex==(UInt32)(Int32)-1 && ExtractResult!=S_OK)
+    FailedIndex=ExtractCallbackSpec->CurrentIndex;
+  Result.failed_file=ItemPath7z(Archive,FailedIndex);
+  Result.encrypted=ItemEncrypted7z(Archive,FailedIndex);
+
   if (ExtractResult!=S_OK)
   {
-    Result.code=ExtractResult==E_OUTOFMEMORY ? RARX_MEMORY:RARX_FATAL;
-    Result.reason=ExtractResult==E_OUTOFMEMORY ? "out of memory":"7z extraction error";
-    if (VolumeStreamSpec && !VolumeStreamSpec->MissingVolume.empty())
+    if (ExtractResult==E_OUTOFMEMORY)
+      Result.SetError(PS5E_NO_MEMORY,"out of memory");
+    else if (ExtractCallbackSpec->PasswordRequested && Password.empty())
+      Result.SetError(PS5E_MISSING_PASSWORD,"file is encrypted, set archive_password=");
+    else if (Ps5LastWriteErrno==ENOSPC || ExtractCallbackSpec->CreateErrno==ENOSPC)
+      Result.SetError(PS5E_NO_SPACE,"no space left on device");
+    else if (ExtractCallbackSpec->CreateFailed)
     {
-      Result.code=RARX_OPEN;
-      Result.reason="missing 7z volume or open error";
-      Result.missing_volume=VolumeStreamSpec->MissingVolume;
+      Result.SetError(PS5E_CREATE,std::string("cannot create output file: ")+strerror(ExtractCallbackSpec->CreateErrno));
+      Result.failed_file=ExtractCallbackSpec->CreateFailedPath;
     }
+    else if (Ps5LastWriteErrno!=0)
+      Result.SetError(PS5E_WRITE,std::string("write error: ")+strerror(Ps5LastWriteErrno));
+    else if (ExtractCallbackSpec->GetLastOpResult()!=NExtract::NOperationResult::kOK)
+      ClassifyOpResult(ExtractCallbackSpec->GetLastOpResult(),Result.encrypted || AnyItemEncrypted7z(Archive),
+                       !Password.empty(),Result);
+    else
+      Result.SetError(PS5E_UNKNOWN,"7z extraction error");
+    Archive->Close();
     return Result;
   }
 
   int OpRes=ExtractCallbackSpec->GetLastOpResult();
   if (OpRes!=NExtract::NOperationResult::kOK)
   {
-    Result.code=OperationResultCode(OpRes);
-    Result.reason=OperationResultReason(OpRes);
-    if (VolumeStreamSpec && !VolumeStreamSpec->MissingVolume.empty())
-      Result.missing_volume=VolumeStreamSpec->MissingVolume;
+    ClassifyOpResult(OpRes,Result.encrypted,!Password.empty(),Result);
+    Archive->Close();
     return Result;
   }
 
-  Result.code=RARX_SUCCESS;
-  Result.reason="success";
+  Result.SetSuccess();
+  Result.failed_file.clear();
+  Archive->Close();
   return Result;
 }

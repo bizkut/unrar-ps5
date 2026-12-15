@@ -1,5 +1,7 @@
 #include "rar.hpp"
 #include "ps5_7z.hpp"
+#include "ps5_zip.hpp"
+#include "ps5_common.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -11,17 +13,26 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <string>
+#ifdef PS5_HOST_TEST
+#include "ps5_host_shim.hpp"
+#else
 #include <sys/cpuset.h>
+#endif
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
 #include <vector>
 
+#ifndef UNRAR_DATA_DIR
 #define UNRAR_DATA_DIR "/data/unrar"
+#endif
 #define UNRAR_CONFIG UNRAR_DATA_DIR "/config.ini"
+#ifndef DEFAULT_EXTRACT_LOCATION
 #define DEFAULT_EXTRACT_LOCATION "/data/homebrew"
+#endif
 #define STAGING_DIR_NAME ".unrar-staging"
 
 typedef struct notify_request
@@ -44,7 +55,12 @@ struct PayloadConfig
   int nice;
   uint64 cpu_mask;
   int progress;
+  bool test_only;        // test_only=1: verify archive, write nothing.
+  bool space_check;      // space_check=0 disables the free-space precheck.
+  bool cleanup_on_error; // cleanup_on_error=0 keeps the staging dir for debugging.
 };
+
+int Ps5LastWriteErrno=0;
 
 struct LockGuard
 {
@@ -86,6 +102,7 @@ struct LockGuard
 
 static int LastNotifiedProgress=-10;
 static int ProgressInterval=10;
+static const char *ProgressLabel="extraction";
 static cpuset_t OriginalCpuAffinity;
 static bool HaveOriginalCpuAffinity=false;
 static bool CpuAffinityApplied=false;
@@ -175,7 +192,7 @@ static std::string DirName(const std::string &Path)
 
 static bool PathExists(const std::string &Path);
 static bool RemoveTree(const std::string &Path,std::string &Error);
-static void LogLine(const char *Fmt,...);
+static void LogLine(const char *Fmt,...) __attribute__((format(printf,1,2)));
 
 enum NormalizeResult
 {
@@ -188,7 +205,8 @@ enum ArchiveType
 {
   ARCHIVE_UNKNOWN,
   ARCHIVE_RAR,
-  ARCHIVE_7Z
+  ARCHIVE_7Z,
+  ARCHIVE_ZIP
 };
 
 static const char *ArchiveTypeName(ArchiveType Type)
@@ -197,6 +215,7 @@ static const char *ArchiveTypeName(ArchiveType Type)
   {
     case ARCHIVE_RAR: return "rar";
     case ARCHIVE_7Z: return "7z";
+    case ARCHIVE_ZIP: return "zip";
     default: return "unknown";
   }
 }
@@ -307,6 +326,9 @@ static ArchiveType DetectArchiveType(const std::string &Path)
         Magic[0]==0x37 && Magic[1]==0x7a && Magic[2]==0xbc &&
         Magic[3]==0xaf && Magic[4]==0x27 && Magic[5]==0x1c)
       return ARCHIVE_7Z;
+    if (MagicSize>=4 && Magic[0]==0x50 && Magic[1]==0x4b &&
+        ((Magic[2]==0x03 && Magic[3]==0x04) || (Magic[2]==0x05 && Magic[3]==0x06)))
+      return ARCHIVE_ZIP;
   }
 
   std::string Name=ToLowerAscii(BaseName(Path));
@@ -317,6 +339,8 @@ static ArchiveType DetectArchiveType(const std::string &Path)
     return ARCHIVE_RAR;
   if (EndsWithNoCase(Name,".7z") || EndsWithNoCase(Name,".7z.001"))
     return ARCHIVE_7Z;
+  if (EndsWithNoCase(Name,".zip"))
+    return ARCHIVE_ZIP;
   return ARCHIVE_UNKNOWN;
 }
 
@@ -348,7 +372,8 @@ static bool IsKnownConfigKey(const std::string &Key)
   return Key=="filename" || Key=="archive_location" || Key=="archive_password" ||
          Key=="rar_location" || Key=="rar_password" ||
          Key=="delete_after" || Key=="extract_location" || Key=="threads" ||
-         Key=="nice" || Key=="cpu_mask" || Key=="progress";
+         Key=="nice" || Key=="cpu_mask" || Key=="progress" ||
+         Key=="test_only" || Key=="space_check" || Key=="cleanup_on_error";
 }
 
 static bool ConfigLooksValid(const std::string &Path)
@@ -378,6 +403,7 @@ static bool ConfigLooksValid(const std::string &Path)
   return false;
 }
 
+static void Notify(const char *Fmt,...) __attribute__((format(printf,1,2)));
 static void Notify(const char *Fmt,...)
 {
   notify_request_t Req;
@@ -438,7 +464,7 @@ extern "C" void Ps5UnrarProgress(int Percent)
   if (Bucket>=LastNotifiedProgress+Interval || Bucket==100 && LastNotifiedProgress<100)
   {
     LastNotifiedProgress=Bucket;
-    Notify("UnRAR: extraction %d%%",Bucket);
+    Notify("UnRAR: %s %d%%",ProgressLabel,Bucket);
   }
 }
 
@@ -520,7 +546,10 @@ static bool EnsureDefaultConfig(const std::string &ConfigPath,std::string &Error
     "threads=0\n"
     "nice=-20\n"
     "cpu_mask=0\n"
-    "progress=10\n";
+    "progress=10\n"
+    "test_only=0\n"
+    "space_check=1\n"
+    "cleanup_on_error=1\n";
 
   if (!WriteTextFile(UNRAR_CONFIG,DefaultConfig))
   {
@@ -528,6 +557,12 @@ static bool EnsureDefaultConfig(const std::string &ConfigPath,std::string &Error
     return false;
   }
   return true;
+}
+
+static bool ParseBool(const std::string &Value)
+{
+  std::string V=ToLowerAscii(Value);
+  return V=="1" || V=="true" || V=="yes" || V=="on";
 }
 
 static void ApplyConfigData(PayloadConfig &Cfg,const std::string &Data,bool AllowFilenames)
@@ -568,6 +603,12 @@ static void ApplyConfigData(PayloadConfig &Cfg,const std::string &Data,bool Allo
       Cfg.nice=atoi(Value.c_str());
     else if (Key=="cpu_mask")
       Cfg.cpu_mask=strtoull(Value.c_str(),NULL,0);
+    else if (Key=="test_only")
+      Cfg.test_only=ParseBool(Value);
+    else if (Key=="space_check")
+      Cfg.space_check=Value.empty() ? true:ParseBool(Value);
+    else if (Key=="cleanup_on_error")
+      Cfg.cleanup_on_error=Value.empty() ? true:ParseBool(Value);
     else if (Key=="progress")
     {
       Cfg.progress=atoi(Value.c_str());
@@ -591,6 +632,9 @@ static bool LoadConfig(PayloadConfig &Cfg,std::string &Error)
   Cfg.nice=-20;
   Cfg.cpu_mask=0;
   Cfg.progress=10;
+  Cfg.test_only=false;
+  Cfg.space_check=true;
+  Cfg.cleanup_on_error=true;
 
   if (!EnsureDefaultConfig(Cfg.config_path,Error))
     return false;
@@ -668,7 +712,8 @@ static bool IsDiscoverableArchiveName(const std::string &Name)
   std::string Lower=ToLowerAscii(Name);
   return EndsWithNoCase(Lower,".rar") ||
          EndsWithNoCase(Lower,".7z") ||
-         EndsWithNoCase(Lower,".7z.001");
+         EndsWithNoCase(Lower,".7z.001") ||
+         EndsWithNoCase(Lower,".zip");
 }
 
 static void CollectArchiveFiles(const std::string &Root,std::vector<std::string> &Paths,int Depth=0)
@@ -721,7 +766,7 @@ static bool FindArchiveFiles(const std::string &ArchiveLocation,std::vector<std:
 
   if (Paths.empty())
   {
-    Error="no .rar or .7z file found under "+ArchiveLocation;
+    Error="no .rar, .7z or .zip file found under "+ArchiveLocation;
     return false;
   }
 
@@ -945,7 +990,7 @@ static const char *ExitReason(RAR_EXIT Code)
     case RARX_SUCCESS: return "success";
     case RARX_WARNING: return "warning";
     case RARX_FATAL: return "fatal extraction error";
-    case RARX_CRC: return "checksum or password error";
+    case RARX_CRC: return "checksum error";
     case RARX_LOCK: return "archive lock error";
     case RARX_WRITE: return "write error";
     case RARX_OPEN: return "open error";
@@ -961,17 +1006,190 @@ static const char *ExitReason(RAR_EXIT Code)
   return "unknown error";
 }
 
-static int RunUnrarExtract(const std::string &ArchivePath,const std::string &DestPath,
-                           const std::string &Password,uint Threads)
+// Detailed diagnostics collected from UnRAR UI callbacks (see uisilent.cpp).
+struct RarDiagState
+{
+  bool PasswordRequested;
+  bool BadPassword;
+  bool Crc;
+  bool CrcEnc;
+  bool CrcPacked;
+  bool MissingVolume;
+  bool UnexpEof;
+  bool BrokenHeader;
+  bool CreateError;
+  bool WriteError;
+  int IoErrno;
+  bool Memory;
+  bool UnknownMethod;
+  bool ReadError;
+  unsigned MessagesLogged;
+  std::string MissingVolumeName;
+  std::string FailedFile;
+  std::string CurrentFile;
+};
+
+static RarDiagState RarDiag;
+
+static void ResetRarDiag()
+{
+  RarDiag=RarDiagState();
+  RarDiag.PasswordRequested=RarDiag.BadPassword=RarDiag.Crc=RarDiag.CrcEnc=false;
+  RarDiag.CrcPacked=RarDiag.MissingVolume=RarDiag.UnexpEof=RarDiag.BrokenHeader=false;
+  RarDiag.CreateError=RarDiag.WriteError=RarDiag.Memory=RarDiag.UnknownMethod=false;
+  RarDiag.ReadError=false;
+  RarDiag.IoErrno=0;
+  RarDiag.MessagesLogged=0;
+}
+
+static std::string WideToUtf8Str(const wchar *Str)
+{
+  std::string Out;
+  if (Str!=NULL && *Str!=0)
+    WideToChar(std::wstring(Str),Out);
+  return Out;
+}
+
+// Archive-relative name in UnRAR messages may be prefixed by the archive
+// path; keep it as reported.
+static void SetRarFailedFile(const wchar *Name)
+{
+  if (RarDiag.FailedFile.empty())
+    RarDiag.FailedFile=WideToUtf8Str(Name);
+}
+
+void Ps5RarFileStart(const std::wstring &FileName)
+{
+  WideToChar(FileName,RarDiag.CurrentFile);
+}
+
+void Ps5RarPasswordRequested(int Type,const std::wstring &FileName)
+{
+  RarDiag.PasswordRequested=true;
+  if (RarDiag.FailedFile.empty() && Type==UIPASSWORD_FILE)
+    WideToChar(FileName,RarDiag.FailedFile);
+}
+
+void Ps5RarUiMessage(int Code,const wchar *Str0,const wchar *Str1)
+{
+  int SavedErrno=errno;
+  switch((UIMESSAGE_CODE)Code)
+  {
+    case UIERROR_CHECKSUM: RarDiag.Crc=true; SetRarFailedFile(Str1); break;
+    case UIERROR_CHECKSUMENC: RarDiag.CrcEnc=true; SetRarFailedFile(Str1); break;
+    case UIERROR_CHECKSUMPACKED: RarDiag.CrcPacked=true; SetRarFailedFile(Str1); break;
+    case UIERROR_BADPSW:
+    case UIWAIT_BADPSW: RarDiag.BadPassword=true; SetRarFailedFile(Str1); break;
+    case UIERROR_MISSINGVOL:
+      RarDiag.MissingVolume=true;
+      if (RarDiag.MissingVolumeName.empty())
+        RarDiag.MissingVolumeName=WideToUtf8Str(Str0);
+      break;
+    case UIERROR_UNEXPEOF: RarDiag.UnexpEof=true; break;
+    case UIERROR_ARCBROKEN: case UIERROR_HEADERBROKEN: case UIERROR_MHEADERBROKEN:
+    case UIERROR_FHEADERBROKEN: case UIERROR_BADARCHIVE:
+      RarDiag.BrokenHeader=true; break;
+    case UIERROR_FILECREATE: case UIERROR_DIRCREATE:
+      RarDiag.CreateError=true; RarDiag.IoErrno=SavedErrno; SetRarFailedFile(Str1); break;
+    case UIERROR_FILEWRITE:
+      RarDiag.WriteError=true; RarDiag.IoErrno=SavedErrno; SetRarFailedFile(Str1); break;
+    case UIERROR_FILEREAD: RarDiag.ReadError=true; break;
+    case UIERROR_MEMORY: case UIERROR_DICTOUTMEM: case UIERROR_EXTRDICTOUTMEM:
+      RarDiag.Memory=true; break;
+    case UIERROR_UNKNOWNMETHOD: case UIERROR_UNKNOWNENCMETHOD: case UIERROR_NEWRARFORMAT:
+      RarDiag.UnknownMethod=true; SetRarFailedFile(Str1); break;
+    default: break;
+  }
+
+  bool IsError=Code<(int)UIMSG_FIRST || Code==(int)UIWAIT_BADPSW;
+  if (IsError && Code!=(int)UIERROR_INCERRCOUNT && RarDiag.MessagesLogged<20)
+  {
+    RarDiag.MessagesLogged++;
+    LogLine("rar_message code=%d arg0=%s arg1=%s",Code,WideToUtf8Str(Str0).c_str(),
+            WideToUtf8Str(Str1).c_str());
+  }
+  errno=SavedErrno;
+}
+
+static void ClassifyRarResult(int ExitCode,bool PasswordSet,Ps5ArchiveResult &R)
+{
+  R.failed_file=RarDiag.FailedFile;
+  if (RarDiag.MissingVolume)
+  {
+    R.SetError(PS5E_MISSING_VOLUME,"missing RAR volume");
+    R.missing_volume=RarDiag.MissingVolumeName;
+  }
+  else if (RarDiag.PasswordRequested && !PasswordSet)
+    R.SetError(PS5E_MISSING_PASSWORD,"archive is encrypted, set archive_password=");
+  else if (RarDiag.BadPassword)
+    R.SetError(PS5E_BAD_PASSWORD,"wrong password");
+  else if ((RarDiag.WriteError || RarDiag.CreateError) && RarDiag.IoErrno==ENOSPC)
+    R.SetError(PS5E_NO_SPACE,"no space left on device");
+  else if (RarDiag.CrcEnc)
+  {
+    R.SetError(PS5E_BAD_DATA,"checksum error in encrypted file (wrong password or corrupt data)");
+    R.encrypted=true;
+  }
+  else if (RarDiag.Crc)
+    R.SetError(PS5E_BAD_DATA,"checksum error (corrupt data)");
+  else if (RarDiag.CrcPacked)
+    R.SetError(PS5E_BAD_DATA,"packed data checksum error (corrupt volume)");
+  else if (RarDiag.UnexpEof)
+    R.SetError(PS5E_BAD_ARCHIVE,"unexpected end of archive (truncated file)");
+  else if (RarDiag.BrokenHeader)
+    R.SetError(PS5E_BAD_ARCHIVE,"broken archive headers");
+  else if (RarDiag.UnknownMethod)
+    R.SetError(PS5E_UNKNOWN_FORMAT,"unsupported RAR compression or encryption method");
+  else if (RarDiag.Memory)
+    R.SetError(PS5E_NO_MEMORY,"out of memory");
+  else if (RarDiag.CreateError)
+    R.SetError(PS5E_CREATE,std::string("cannot create output file: ")+strerror(RarDiag.IoErrno));
+  else if (RarDiag.WriteError)
+    R.SetError(PS5E_WRITE,std::string("write error: ")+strerror(RarDiag.IoErrno));
+  else if (RarDiag.ReadError)
+    R.SetError(PS5E_READ,"read error");
+  else
+  {
+    switch(ExitCode)
+    {
+      case RARX_SUCCESS:
+      case RARX_WARNING:
+        R.SetSuccess();
+        R.code=ExitCode;
+        if (ExitCode==RARX_WARNING)
+          R.reason="warning";
+        R.failed_file.clear();
+        return;
+      case RARX_CRC: R.SetError(PS5E_BAD_DATA,"checksum error (corrupt data)"); break;
+      case RARX_BADPWD: R.SetError(PS5E_BAD_PASSWORD,"wrong password"); break;
+      case RARX_OPEN: R.SetError(PS5E_READ,"cannot open archive"); break;
+      case RARX_BADARC: R.SetError(PS5E_BAD_ARCHIVE,"bad archive"); break;
+      case RARX_MEMORY: R.SetError(PS5E_NO_MEMORY,"out of memory"); break;
+      case RARX_WRITE: R.SetError(PS5E_WRITE,"write error"); break;
+      case RARX_CREATE: R.SetError(PS5E_CREATE,"file create error"); break;
+      case RARX_READ: R.SetError(PS5E_READ,"read error"); break;
+      case RARX_NOFILES: R.SetError(PS5E_NO_FILES,"no files extracted"); break;
+      default: R.SetError(PS5E_UNKNOWN,ExitReason((RAR_EXIT)ExitCode)); break;
+    }
+  }
+  if (R.failed_file.empty() && R.error!=PS5E_MISSING_VOLUME)
+    R.failed_file=RarDiag.CurrentFile;
+}
+
+static int RunUnrarCommand(const std::string &ArchivePath,const std::string &DestPath,
+                           const std::string &Password,uint Threads,bool TestOnly)
 {
   ErrHandler.Clean();
   ErrHandler.SetSignalHandlers(true);
 
   std::unique_ptr<CommandData> Cmd(new CommandData);
-  Cmd->Command=L"X";
+  Cmd->Command=TestOnly ? L"T":L"X";
   CharToWide(ArchivePath,Cmd->ArcName);
-  CharToWide(DestPath,Cmd->ExtrPath);
-  AddEndSlash(Cmd->ExtrPath);
+  if (!TestOnly)
+  {
+    CharToWide(DestPath,Cmd->ExtrPath);
+    AddEndSlash(Cmd->ExtrPath);
+  }
   Cmd->AddArcName(Cmd->ArcName);
   Cmd->FileArgs.AddString(MASKALL);
   Cmd->AllYes=true;
@@ -1017,6 +1235,139 @@ static int RunUnrarExtract(const std::string &ArchivePath,const std::string &Des
   return ErrHandler.GetErrorCode();
 }
 
+static Ps5ArchiveResult RunUnrarExtract(const std::string &ArchivePath,const std::string &DestPath,
+                                        const std::string &Password,uint Threads,bool TestOnly)
+{
+  ResetRarDiag();
+  int Code=RunUnrarCommand(ArchivePath,DestPath,Password,Threads,TestOnly);
+  Ps5ArchiveResult R;
+  ClassifyRarResult(Code,!Password.empty(),R);
+  return R;
+}
+
+static bool IsParamJsonPath(std::string Path)
+{
+  for (size_t I=0;I<Path.size();I++)
+    Path[I]=Path[I]=='\\' ? '/':(char)std::tolower((unsigned char)Path[I]);
+  return Path=="sce_sys/param.json" ||
+         (Path.size()>19 && Path.compare(Path.size()-19,19,"/sce_sys/param.json")==0);
+}
+
+// Reads RAR headers of all volumes (no decompression) to sum unpacked size
+// and detect missing volumes / missing passwords up front.
+static bool GetRarInfo(const std::string &ArchivePath,const std::string &Password,Ps5ArchiveInfo &Info)
+{
+  Info=Ps5ArchiveInfo();
+  ResetRarDiag();
+  ErrHandler.Clean();
+  ErrHandler.SetSignalHandlers(true);
+  uiInit(SOUND_NOTIFY_OFF);
+
+  bool Ok=false;
+  bool NotRar=false;
+  int Code=RARX_SUCCESS;
+  try
+  {
+    std::unique_ptr<CommandData> Cmd(new CommandData);
+    Cmd->Command=L"L";
+    Cmd->AllYes=true;
+    Cmd->DisableCopyright=true;
+    Cmd->DisableDone=true;
+    Cmd->DisableNames=true;
+    if (!Password.empty())
+    {
+      std::wstring PasswordW;
+      CharToWide(Password,PasswordW);
+      Cmd->Password.Set(PasswordW.c_str());
+    }
+
+    std::wstring ArcNameW;
+    CharToWide(ArchivePath,ArcNameW);
+    Archive Arc(Cmd.get());
+    if (Arc.WOpen(ArcNameW))
+    {
+      while (true)
+      {
+        if (!Arc.IsArchive(true))
+        {
+          NotRar=true;
+          break;
+        }
+        bool SplitAfter=false;
+        bool NextVolume=false;
+        while (Arc.ReadHeader()>0)
+        {
+          HEADER_TYPE HeaderType=Arc.GetHeaderType();
+          if (HeaderType==HEAD_ENDARC)
+          {
+            NextVolume=Arc.EndArcHead.NextVolume;
+            break;
+          }
+          if (HeaderType==HEAD_FILE)
+            SplitAfter=Arc.FileHead.SplitAfter;
+          if (HeaderType==HEAD_FILE && !Arc.FileHead.SplitBefore)
+          {
+            std::string Name;
+            WideToChar(Arc.FileHead.FileName,Name);
+            if (!Arc.FileHead.Dir)
+            {
+              if (Arc.FileHead.UnpSize>0)
+                Info.unpacked_bytes+=(uint64)Arc.FileHead.UnpSize;
+              Info.files++;
+              if (IsParamJsonPath(Name))
+                Info.has_param_json=true;
+            }
+          }
+          Arc.SeekToNext();
+        }
+        if (!RarDiag.BadPassword && (SplitAfter || NextVolume) &&
+            MergeArchive(Arc,NULL,false,'L'))
+          Arc.Seek(0,SEEK_SET);
+        else
+          break;
+      }
+      Ok=!NotRar;
+    }
+    else
+      Info.open.SetError(PS5E_READ,"cannot open archive file");
+  }
+  catch (RAR_EXIT ErrCode)
+  {
+    Code=ErrCode;
+  }
+  catch (...)
+  {
+    Code=RARX_FATAL;
+  }
+
+  if (RarDiag.PasswordRequested && Password.empty())
+  {
+    Info.open.SetError(PS5E_MISSING_PASSWORD,"archive headers are encrypted, set archive_password=");
+    return false;
+  }
+  if (RarDiag.BadPassword)
+  {
+    Info.open.SetError(PS5E_BAD_PASSWORD,"wrong password (cannot decrypt RAR headers)");
+    return false;
+  }
+  if (RarDiag.MissingVolume)
+  {
+    Info.open.SetError(PS5E_MISSING_VOLUME,"missing RAR volume");
+    Info.open.missing_volume=RarDiag.MissingVolumeName;
+    return false;
+  }
+  if (!Ok || Code!=RARX_SUCCESS)
+  {
+    if (Info.open.error==PS5E_UNKNOWN || Info.open.error==PS5E_NONE)
+      Info.open.SetError(NotRar ? PS5E_BAD_ARCHIVE:PS5E_UNKNOWN,
+                         NotRar ? "not a RAR archive or broken headers":ExitReason((RAR_EXIT)Code));
+    return false;
+  }
+  Info.known=true;
+  Info.open.SetSuccess();
+  return true;
+}
+
 static NormalizeResult NormalizeExtractedApp(const PayloadConfig &Cfg,const std::string &StagePath,
                                              std::string &TitleId,
                                              std::string &FinalPath,std::string &Error)
@@ -1050,7 +1401,14 @@ static NormalizeResult NormalizeExtractedApp(const PayloadConfig &Cfg,const std:
   if (ParamRoot!=StagePath)
     return MovePath(ParamRoot,FinalPath,Error) ? NORMALIZE_INSTALLED:NORMALIZE_ERROR;
 
-  return MoveDirectoryContents(StagePath,FinalPath,Error) ? NORMALIZE_INSTALLED:NORMALIZE_ERROR;
+  if (MoveDirectoryContents(StagePath,FinalPath,Error))
+    return NORMALIZE_INSTALLED;
+  // FinalPath did not exist before (checked above), so it was created by this
+  // run; remove the half-moved copy so the next run does not treat it as
+  // already installed.
+  std::string CleanupError;
+  RemoveTree(FinalPath,CleanupError);
+  return NORMALIZE_ERROR;
 }
 
 static std::string GetArchiveStem(const std::string &Name)
@@ -1067,6 +1425,11 @@ static std::string GetArchiveStem(const std::string &Name)
   {
     Stem.erase(Stem.size()-3);
     Lower.erase(Lower.size()-3);
+  }
+  else if (EndsWithNoCase(Lower,".zip"))
+  {
+    Stem.erase(Stem.size()-4);
+    Lower.erase(Lower.size()-4);
   }
   else if (EndsWithNoCase(Stem,".rar"))
   {
@@ -1300,7 +1663,7 @@ static void DeleteArchiveFiles(const std::string &ArchivePath,ArchiveType Type)
   std::string Name=BaseName(ArchivePath);
   std::string Stem=GetArchiveStem(Name);
 
-  if (Type==ARCHIVE_7Z && !Is7zVolumeName(Name))
+  if ((Type==ARCHIVE_7Z && !Is7zVolumeName(Name)) || Type==ARCHIVE_ZIP)
   {
     unlink(ArchivePath.c_str());
     return;
@@ -1325,81 +1688,393 @@ static void DeleteArchiveFiles(const std::string &ArchivePath,ArchiveType Type)
   closedir(D);
 }
 
-static int ExtractArchive(const PayloadConfig &Cfg,const std::string &ArchivePath,
-                          const std::string &SidecarConfigPath,size_t Index,size_t Total,
-                          bool &Installed)
+static std::string HumanBytes(uint64 Bytes)
+{
+  static const char *Units[]={"B","KiB","MiB","GiB","TiB"};
+  double Value=(double)Bytes;
+  int Unit=0;
+  while (Value>=1024.0 && Unit<4)
+  {
+    Value/=1024.0;
+    Unit++;
+  }
+  char Buf[32];
+  if (Unit==0)
+    snprintf(Buf,sizeof(Buf),"%llu B",(unsigned long long)Bytes);
+  else
+    snprintf(Buf,sizeof(Buf),"%.2f %s",Value,Units[Unit]);
+  return Buf;
+}
+
+static std::string HumanDuration(uint64 Ms)
+{
+  char Buf[32];
+  uint64 Sec=Ms/1000;
+  if (Sec>=3600)
+    snprintf(Buf,sizeof(Buf),"%lluh%02llum%02llus",(unsigned long long)(Sec/3600),
+             (unsigned long long)((Sec/60)%60),(unsigned long long)(Sec%60));
+  else if (Sec>=60)
+    snprintf(Buf,sizeof(Buf),"%llum%02llus",(unsigned long long)(Sec/60),(unsigned long long)(Sec%60));
+  else
+    snprintf(Buf,sizeof(Buf),"%llu.%llus",(unsigned long long)Sec,(unsigned long long)((Ms%1000)/100));
+  return Buf;
+}
+
+static uint64 TreeSize(const std::string &Path,int Depth=0)
+{
+  struct stat St;
+  if (Depth>64 || lstat(Path.c_str(),&St)!=0)
+    return 0;
+  if (S_ISREG(St.st_mode))
+    return (uint64)St.st_size;
+  if (!S_ISDIR(St.st_mode))
+    return 0;
+  uint64 Total=0;
+  DIR *Dir=opendir(Path.c_str());
+  if (Dir==NULL)
+    return 0;
+  for (;;)
+  {
+    struct dirent *Entry=readdir(Dir);
+    if (Entry==NULL)
+      break;
+    std::string Name=Entry->d_name;
+    if (Name=="." || Name=="..")
+      continue;
+    Total+=TreeSize(JoinPath(Path,Name),Depth+1);
+  }
+  closedir(Dir);
+  return Total;
+}
+
+// Required free space for extraction: unpacked size plus 1% and 64 MiB
+// for filesystem overhead (block rounding, directories, metadata).
+static uint64 RequiredSpace(uint64 Unpacked)
+{
+  return Unpacked+Unpacked/100+((uint64)64<<20);
+}
+
+static bool QueryFreeSpace(const std::string &Path,uint64 &Available,int &Err)
+{
+  struct statvfs Vfs;
+  memset(&Vfs,0,sizeof(Vfs));
+  if (statvfs(Path.c_str(),&Vfs)!=0)
+  {
+    Err=errno;
+    return false;
+  }
+  uint64 Block=Vfs.f_frsize!=0 ? (uint64)Vfs.f_frsize:(uint64)Vfs.f_bsize;
+  Available=(uint64)Vfs.f_bavail*Block;
+#ifdef PS5_HOST_TEST
+  const char *Fake=getenv("PS5_TEST_FREE_BYTES");
+  if (Fake!=NULL && *Fake!=0)
+    Available=strtoull(Fake,NULL,10);
+#endif
+  Err=0;
+  return true;
+}
+
+static bool GetArchiveInfo(ArchiveType Type,const std::string &ArchivePath,const std::string &Password,
+                           Ps5ArchiveInfo &Info)
+{
+  switch(Type)
+  {
+    case ARCHIVE_RAR: return GetRarInfo(ArchivePath,Password,Info);
+    case ARCHIVE_7Z: return Get7zInfo(ArchivePath,Password,Info);
+    case ARCHIVE_ZIP: return GetZipInfo(ArchivePath,Info);
+    default: Info=Ps5ArchiveInfo(); return false;
+  }
+}
+
+static Ps5ArchiveResult RunArchiveEngine(ArchiveType Type,const PayloadConfig &Cfg,
+                                         const std::string &ArchivePath,const std::string &DestPath)
+{
+  if (Type==ARCHIVE_RAR)
+    return RunUnrarExtract(ArchivePath,DestPath,Cfg.archive_password,Cfg.threads,Cfg.test_only);
+  if (Type==ARCHIVE_7Z)
+    return Run7zExtract(ArchivePath,DestPath,Cfg.archive_password,Cfg.threads,Cfg.test_only);
+  return RunZipExtract(ArchivePath,DestPath,Cfg.test_only);
+}
+
+struct ArchiveSummary
+{
+  std::string archive_path;
+  ArchiveType type;
+  bool test;
+  std::string result;     // installed | skipped | test_ok | failed
+  std::string error_name; // none, ERAR_* or payload error
+  int code;
+  std::string reason;
+  std::string failed_file;
+  uint64 start_ms;
+  bool unpacked_known;
+  uint64 unpacked;
+  std::string final_path;
+};
+
+static void EmitSummary(const ArchiveSummary &S)
+{
+  uint64 ElapsedMs=NowMs()-S.start_ms;
+  std::string Name=BaseName(S.archive_path);
+  std::string Elapsed=HumanDuration(ElapsedMs);
+  std::string Size=S.unpacked_known ? HumanBytes(S.unpacked):std::string("unknown");
+  char SizeBytes[32];
+  if (S.unpacked_known)
+    snprintf(SizeBytes,sizeof(SizeBytes),"%llu",(unsigned long long)S.unpacked);
+  else
+    snprintf(SizeBytes,sizeof(SizeBytes),"unknown");
+
+  bool Failed=S.result=="failed";
+  LogLine("summary archive=%s archive_type=%s mode=%s result=%s error=%s code=%d elapsed_ms=%llu elapsed=%s unpacked_bytes=%s unpacked=\"%s\" final_path=%s%s%s%s%s%s%s",
+          S.archive_path.c_str(),ArchiveTypeName(S.type),S.test ? "test":"extract",
+          S.result.c_str(),S.error_name.c_str(),S.code,(unsigned long long)ElapsedMs,Elapsed.c_str(),
+          SizeBytes,Size.c_str(),S.final_path.empty() ? "none":S.final_path.c_str(),
+          Failed ? " reason=\"":"",Failed ? S.reason.c_str():"",Failed ? "\"":"",
+          S.failed_file.empty() ? "":" failed_file=\"",S.failed_file.c_str(),
+          S.failed_file.empty() ? "":"\"");
+
+  if (S.result=="installed")
+    Notify("Archive done: %s installed | %s | %s | %s",Name.c_str(),Elapsed.c_str(),Size.c_str(),
+           S.final_path.c_str());
+  else if (S.result=="test_ok")
+    Notify("Archive test OK: %s | %s | %s verified",Name.c_str(),Elapsed.c_str(),Size.c_str());
+  else if (S.result=="skipped")
+    Notify("Archive skipped: %s | %s",Name.c_str(),S.reason.c_str());
+  else
+    Notify("Archive %s: %s | %s [%s]%s%s | %s",S.test ? "test FAILED":"FAILED",Name.c_str(),
+           S.reason.c_str(),S.error_name.c_str(),
+           S.failed_file.empty() ? "":" | file: ",S.failed_file.c_str(),Elapsed.c_str());
+}
+
+static void LogEngineResult(const char *Tag,const std::string &ArchivePath,ArchiveType Type,
+                            const Ps5ArchiveResult &R,uint64 ElapsedMs)
+{
+  LogLine("%s archive=%s archive_type=%s code=%d reason=%s error=%s erar=%d elapsed_ms=%llu processed_bytes=%llu%s%s%s%s%s",
+          Tag,ArchivePath.c_str(),ArchiveTypeName(Type),R.code,R.reason.c_str(),
+          Ps5ErrorName(R.error),Ps5ErrorErar(R.error),(unsigned long long)ElapsedMs,
+          (unsigned long long)R.processed_bytes,
+          R.encrypted ? " encrypted=1":"",
+          R.failed_file.empty() ? "":" failed_file=",R.failed_file.c_str(),
+          R.missing_volume.empty() ? "":" missing_volume=",R.missing_volume.c_str());
+}
+
+static void CleanupStage(const PayloadConfig &Cfg,const std::string &StagePath,const char *Why)
+{
+  if (!Cfg.cleanup_on_error)
+  {
+    LogLine("cleanup stage_path=%s result=kept reason=%s cleanup_on_error=0",StagePath.c_str(),Why);
+    return;
+  }
+  std::string Error;
+  if (RemoveTree(StagePath,Error))
+    LogLine("cleanup stage_path=%s result=ok reason=%s",StagePath.c_str(),Why);
+  else
+    LogLine("cleanup stage_path=%s result=fail reason=%s error=%s",StagePath.c_str(),Why,Error.c_str());
+}
+
+static bool PathIsInside(const std::string &Path,const std::string &Dir)
+{
+  if (Dir.empty())
+    return false;
+  std::string Prefix=Dir[Dir.size()-1]=='/' ? Dir:Dir+"/";
+  return Path.compare(0,Prefix.size(),Prefix)==0;
+}
+
+static int ExtractArchiveInner(const PayloadConfig &Cfg,const std::string &ArchivePath,
+                               const std::string &SidecarConfigPath,size_t Index,size_t Total,
+                               bool AutoMode,bool &Installed,ArchiveSummary &Sum)
 {
   std::string Error;
   Installed=false;
   std::string StagePath=JoinPath(Cfg.extract_location,STAGING_DIR_NAME);
   ArchiveType Type=DetectArchiveType(ArchivePath);
+  Sum.type=Type;
+  ProgressLabel=Cfg.test_only ? "testing":"extraction";
   if (Type==ARCHIVE_UNKNOWN)
   {
-    Notify("Archive error: unsupported archive type");
     LogLine("archive_error archive=%s reason=unsupported_archive_type",ArchivePath.c_str());
+    Sum.result="failed";
+    Sum.error_name=Ps5ErrorName(PS5E_UNKNOWN_FORMAT);
+    Sum.reason="unsupported archive type";
+    Sum.code=RARX_USERERROR;
     return RARX_USERERROR;
   }
 
-  Notify("Archive: starting %u/%u %s",(unsigned)(Index+1),(unsigned)Total,BaseName(ArchivePath).c_str());
-  LogLine("start archive=%s archive_type=%s config=%s sidecar_config=%s archive_location=%s extract_location=%s stage_path=%s delete_after=%u threads=%u nice=%d cpu_mask=0x%llx progress=%d",
+  Notify("Archive: %s %u/%u %s",Cfg.test_only ? "testing":"starting",(unsigned)(Index+1),
+         (unsigned)Total,BaseName(ArchivePath).c_str());
+  LogLine("start archive=%s archive_type=%s config=%s sidecar_config=%s archive_location=%s extract_location=%s stage_path=%s delete_after=%u threads=%u nice=%d cpu_mask=0x%llx progress=%d test_only=%u space_check=%u cleanup_on_error=%u",
           ArchivePath.c_str(),ArchiveTypeName(Type),Cfg.config_path.c_str(),
           SidecarConfigPath.empty() ? "none":SidecarConfigPath.c_str(),
           Cfg.archive_location.c_str(),Cfg.extract_location.c_str(),StagePath.c_str(),
           Cfg.delete_after ? 1:0,Cfg.threads,Cfg.nice,
-          (unsigned long long)Cfg.cpu_mask,Cfg.progress);
+          (unsigned long long)Cfg.cpu_mask,Cfg.progress,Cfg.test_only ? 1:0,
+          Cfg.space_check ? 1:0,Cfg.cleanup_on_error ? 1:0);
   LastNotifiedProgress=-10;
 
-  std::string ExistingTitleId;
-  std::string ExistingFinalPath;
-  if (ShouldSkipExistingInstallBeforeExtract(Cfg,ArchivePath,ExistingTitleId,ExistingFinalPath))
+  if (!Cfg.test_only)
   {
-    Notify("Archive skipped: %s already installed",ExistingTitleId.c_str());
-    LogLine("skip archive=%s archive_type=%s title_id=%s final_path=%s reason=already_installed_precheck",
-            ArchivePath.c_str(),ArchiveTypeName(Type),ExistingTitleId.c_str(),ExistingFinalPath.c_str());
+    std::string ExistingTitleId;
+    std::string ExistingFinalPath;
+    if (ShouldSkipExistingInstallBeforeExtract(Cfg,ArchivePath,ExistingTitleId,ExistingFinalPath))
+    {
+      LogLine("skip archive=%s archive_type=%s title_id=%s final_path=%s reason=already_installed_precheck",
+              ArchivePath.c_str(),ArchiveTypeName(Type),ExistingTitleId.c_str(),ExistingFinalPath.c_str());
+      Sum.result="skipped";
+      Sum.reason=ExistingTitleId+" already installed";
+      Sum.final_path=ExistingFinalPath;
+      Sum.code=RARX_SUCCESS;
+      return RARX_SUCCESS;
+    }
+
+    if (PathIsInside(ArchivePath,StagePath))
+    {
+      LogLine("archive_error archive=%s reason=archive_inside_staging_dir stage_path=%s",
+              ArchivePath.c_str(),StagePath.c_str());
+      Sum.result="failed";
+      Sum.error_name="BAD_CONFIG";
+      Sum.reason="archive is inside the staging directory";
+      Sum.code=RARX_USERERROR;
+      return RARX_USERERROR;
+    }
+  }
+
+  // Header-only pass: unpacked size, missing volumes, missing password.
+  uint64 InfoStart=NowMs();
+  Ps5ArchiveInfo Info;
+  bool InfoOk=GetArchiveInfo(Type,ArchivePath,Cfg.archive_password,Info);
+  LogLine("archive_info archive=%s archive_type=%s result=%s unpacked_bytes=%llu files=%llu has_param_json=%u error=%s reason=%s elapsed_ms=%llu%s%s",
+          ArchivePath.c_str(),ArchiveTypeName(Type),InfoOk ? "ok":"fail",
+          (unsigned long long)Info.unpacked_bytes,(unsigned long long)Info.files,
+          Info.has_param_json ? 1:0,Ps5ErrorName(Info.open.error),Info.open.reason.c_str(),
+          (unsigned long long)(NowMs()-InfoStart),
+          Info.open.missing_volume.empty() ? "":" missing_volume=",Info.open.missing_volume.c_str());
+  if (InfoOk)
+  {
+    Sum.unpacked_known=true;
+    Sum.unpacked=Info.unpacked_bytes;
+  }
+  if (!InfoOk && (Info.open.error==PS5E_MISSING_VOLUME || Info.open.error==PS5E_MISSING_PASSWORD))
+  {
+    // Definite errors: fail before writing anything.
+    LogEngineResult(Cfg.test_only ? "test_result":"extract_result",ArchivePath,Type,Info.open,0);
+    Sum.result="failed";
+    Sum.error_name=Ps5ErrorName(Info.open.error);
+    Sum.reason=Info.open.reason;
+    if (!Info.open.missing_volume.empty())
+      Sum.reason+=": "+BaseName(Info.open.missing_volume);
+    Sum.code=Info.open.code;
+    return Info.open.code;
+  }
+
+  if (Type==ARCHIVE_ZIP && AutoMode && InfoOk && !Info.has_param_json)
+  {
+    LogLine("skip archive=%s archive_type=zip reason=zip_without_sce_sys_param_json",ArchivePath.c_str());
+    Sum.result="skipped";
+    Sum.reason="ZIP is not a PS5 app (no sce_sys/param.json)";
+    Sum.code=RARX_SUCCESS;
     return RARX_SUCCESS;
+  }
+
+  if (Cfg.test_only)
+  {
+    uint64 TestStart=NowMs();
+    Ps5ArchiveResult R=RunArchiveEngine(Type,Cfg,ArchivePath,"");
+    LogEngineResult("test_result",ArchivePath,Type,R,NowMs()-TestStart);
+    Sum.code=R.code;
+    Sum.error_name=Ps5ErrorName(R.error);
+    Sum.failed_file=R.failed_file;
+    if (R.error==PS5E_NONE)
+    {
+      Ps5UnrarProgress(100);
+      Sum.result="test_ok";
+      Sum.reason="all files verified";
+      if (!Sum.unpacked_known && R.processed_bytes>0)
+      {
+        Sum.unpacked_known=true;
+        Sum.unpacked=R.processed_bytes;
+      }
+      return R.code;
+    }
+    Sum.result="failed";
+    Sum.reason=R.reason;
+    if (!R.missing_volume.empty())
+      Sum.reason+=": "+BaseName(R.missing_volume);
+    return R.code;
   }
 
   if (!RemoveTree(StagePath,Error))
   {
-    Notify("Archive error: %s",Error.c_str());
     LogLine("staging_error %s",Error.c_str());
+    Sum.result="failed";
+    Sum.error_name="STAGING_ERROR";
+    Sum.reason=Error;
+    Sum.code=1;
     return 1;
   }
   if (!MkdirAll(StagePath))
   {
-    Notify("Archive error: failed to create staging directory");
     LogLine("staging_error failed to create staging directory: %s",StagePath.c_str());
+    Sum.result="failed";
+    Sum.error_name="STAGING_ERROR";
+    Sum.reason="failed to create staging directory";
+    Sum.code=1;
     return 1;
   }
 
+  if (Cfg.space_check)
+  {
+    uint64 Available=0;
+    int Err=0;
+    if (!InfoOk)
+      LogLine("space_check path=%s result=skipped reason=unpacked_size_unknown",StagePath.c_str());
+    else if (!QueryFreeSpace(StagePath,Available,Err))
+      LogLine("space_check path=%s result=skipped reason=statvfs_failed errno=%d",StagePath.c_str(),Err);
+    else
+    {
+      uint64 Needed=RequiredSpace(Info.unpacked_bytes);
+      bool Enough=Available>=Needed;
+      LogLine("space_check path=%s result=%s unpacked_bytes=%llu needed_bytes=%llu available_bytes=%llu needed=\"%s\" available=\"%s\"",
+              StagePath.c_str(),Enough ? "ok":"insufficient",
+              (unsigned long long)Info.unpacked_bytes,(unsigned long long)Needed,
+              (unsigned long long)Available,HumanBytes(Needed).c_str(),HumanBytes(Available).c_str());
+      if (!Enough)
+      {
+        LogLine("space_error archive=%s path=%s needed_bytes=%llu available_bytes=%llu error=NO_SPACE",
+                ArchivePath.c_str(),Cfg.extract_location.c_str(),
+                (unsigned long long)Needed,(unsigned long long)Available);
+        CleanupStage(Cfg,StagePath,"no_space");
+        Sum.result="failed";
+        Sum.error_name=Ps5ErrorName(PS5E_NO_SPACE);
+        Sum.reason="not enough space on "+Cfg.extract_location+": need "+HumanBytes(Needed)+
+                   ", free "+HumanBytes(Available);
+        Sum.code=Ps5ErrorExitCode(PS5E_NO_SPACE);
+        return Sum.code;
+      }
+    }
+  }
+
   uint64 ExtractStart=NowMs();
-  int Code=RARX_FATAL;
-  std::string Reason;
-  std::string MissingVolume;
-  if (Type==ARCHIVE_RAR)
-  {
-    Code=RunUnrarExtract(ArchivePath,StagePath,Cfg.archive_password,Cfg.threads);
-    Reason=ExitReason((RAR_EXIT)Code);
-  }
-  else
-  {
-    SevenZExtractResult SevenZ=Run7zExtract(ArchivePath,StagePath,Cfg.archive_password,Cfg.threads);
-    Code=SevenZ.code;
-    Reason=SevenZ.reason;
-    MissingVolume=SevenZ.missing_volume;
-  }
+  Ps5ArchiveResult R=RunArchiveEngine(Type,Cfg,ArchivePath,StagePath);
   uint64 ExtractMs=NowMs()-ExtractStart;
-  LogLine("extract_result archive=%s archive_type=%s code=%d reason=%s elapsed_ms=%llu%s%s",
-          ArchivePath.c_str(),ArchiveTypeName(Type),Code,Reason.c_str(),
-          (unsigned long long)ExtractMs,
-          MissingVolume.empty() ? "":" missing_volume=",
-          MissingVolume.empty() ? "":MissingVolume.c_str());
-  if (Code!=RARX_SUCCESS && Code!=RARX_WARNING)
+  LogEngineResult("extract_result",ArchivePath,Type,R,ExtractMs);
+  int Code=R.code;
+  if (R.error!=PS5E_NONE)
   {
-    Notify("Archive error: %s",Reason.c_str());
+    CleanupStage(Cfg,StagePath,"extract_failed");
+    Sum.result="failed";
+    Sum.error_name=Ps5ErrorName(R.error);
+    Sum.reason=R.reason;
+    if (!R.missing_volume.empty())
+      Sum.reason+=": "+BaseName(R.missing_volume);
+    Sum.failed_file=R.failed_file;
+    Sum.code=Code;
     return Code;
   }
   Ps5UnrarProgress(100);
+
+  uint64 StageBytes=TreeSize(StagePath);
+  Sum.unpacked_known=true;
+  Sum.unpacked=StageBytes;
 
   std::string TitleId;
   std::string FinalPath;
@@ -1407,8 +2082,12 @@ static int ExtractArchive(const PayloadConfig &Cfg,const std::string &ArchivePat
   NormalizeResult Result=NormalizeExtractedApp(Cfg,StagePath,TitleId,FinalPath,Error);
   if (Result==NORMALIZE_ERROR)
   {
-    Notify("Archive error: %s",Error.c_str());
     LogLine("normalize_error %s",Error.c_str());
+    CleanupStage(Cfg,StagePath,"normalize_failed");
+    Sum.result="failed";
+    Sum.error_name="LAYOUT_ERROR";
+    Sum.reason=Error;
+    Sum.code=1;
     return 1;
   }
   uint64 NormalizeMs=NowMs()-NormalizeStart;
@@ -1417,21 +2096,47 @@ static int ExtractArchive(const PayloadConfig &Cfg,const std::string &ArchivePat
 
   if (Result==NORMALIZE_SKIPPED)
   {
-    Notify("Archive skipped: %s already installed",TitleId.c_str());
     LogLine("skip archive=%s archive_type=%s title_id=%s final_path=%s extract_ms=%llu normalize_ms=%llu reason=already_installed",
             ArchivePath.c_str(),ArchiveTypeName(Type),TitleId.c_str(),FinalPath.c_str(),
             (unsigned long long)ExtractMs,(unsigned long long)NormalizeMs);
+    Sum.result="skipped";
+    Sum.reason=TitleId+" already installed";
+    Sum.final_path=FinalPath;
+    Sum.code=Code;
     return Code;
   }
 
   if (Cfg.delete_after)
     DeleteArchiveFiles(ArchivePath,Type);
 
-  Notify("Archive done: %s installed to %s",TitleId.c_str(),FinalPath.c_str());
   LogLine("done archive=%s archive_type=%s title_id=%s final_path=%s extract_ms=%llu normalize_ms=%llu",
           ArchivePath.c_str(),ArchiveTypeName(Type),TitleId.c_str(),FinalPath.c_str(),
           (unsigned long long)ExtractMs,(unsigned long long)NormalizeMs);
   Installed=true;
+  Sum.result="installed";
+  Sum.final_path=FinalPath;
+  Sum.code=Code;
+  return Code;
+}
+
+static int ExtractArchive(const PayloadConfig &Cfg,const std::string &ArchivePath,
+                          const std::string &SidecarConfigPath,size_t Index,size_t Total,
+                          bool AutoMode,bool &Installed)
+{
+  ArchiveSummary Sum;
+  Sum.archive_path=ArchivePath;
+  Sum.type=ARCHIVE_UNKNOWN;
+  Sum.test=Cfg.test_only;
+  Sum.result="failed";
+  Sum.error_name="none";
+  Sum.code=RARX_FATAL;
+  Sum.start_ms=NowMs();
+  Sum.unpacked_known=false;
+  Sum.unpacked=0;
+  int Code=ExtractArchiveInner(Cfg,ArchivePath,SidecarConfigPath,Index,Total,AutoMode,Installed,Sum);
+  if (Sum.result!="failed")
+    Sum.error_name="none";
+  EmitSummary(Sum);
   return Code;
 }
 
@@ -1483,10 +2188,11 @@ int main(int argc,char *argv[])
 
   ProgressInterval=Cfg.progress;
 
-  LogLine("queue config=%s archives=%u progress=%d",Cfg.config_path.c_str(),
-          (unsigned)Archives.size(),Cfg.progress);
+  LogLine("queue config=%s archives=%u progress=%d test_only=%u",Cfg.config_path.c_str(),
+          (unsigned)Archives.size(),Cfg.progress,Cfg.test_only ? 1:0);
   int FinalCode=RARX_SUCCESS;
   bool AnyInstalled=false;
+  unsigned Tested=0,Failed=0,InstalledCount=0;
   for (size_t I=0;I<Archives.size();I++)
   {
     PayloadConfig ArchiveCfg=Cfg;
@@ -1502,24 +2208,46 @@ int main(int argc,char *argv[])
     ProgressInterval=ArchiveCfg.progress;
     bool Installed=false;
     int Code=ExtractArchive(ArchiveCfg,Archives[I],SidecarConfigPath,I,Archives.size(),
-                            Installed);
+                            AutoMode,Installed);
+    if (ArchiveCfg.test_only)
+    {
+      // In test mode every queued archive is verified; keep the worst code.
+      Tested++;
+      if (Code!=RARX_SUCCESS && Code!=RARX_WARNING)
+      {
+        Failed++;
+        FinalCode=Code;
+      }
+      else if (Code==RARX_WARNING && FinalCode==RARX_SUCCESS)
+        FinalCode=Code;
+      continue;
+    }
     if (Code!=RARX_SUCCESS && Code!=RARX_WARNING)
+    {
+      LogLine("queue_done archives=%u installed=%u tested=%u failed=1 result=stopped_on_error code=%d",
+              (unsigned)Archives.size(),InstalledCount,Tested,Code);
       return Code;
+    }
     if (Code==RARX_WARNING)
       FinalCode=Code;
     if (Installed)
     {
       AnyInstalled=true;
+      InstalledCount++;
       if (AutoMode)
         break;
     }
   }
 
-  if (AutoMode && !AnyInstalled)
+  if (AutoMode && !AnyInstalled && Tested==0)
   {
     Notify("UnRAR: no new archives to extract");
     LogLine("queue_result reason=no_new_archives");
   }
+  if (Tested>0 && Archives.size()>1)
+    Notify("UnRAR test: %u archive(s) tested, %u failed",Tested,Failed);
+  LogLine("queue_done archives=%u installed=%u tested=%u failed=%u code=%d",
+          (unsigned)Archives.size(),InstalledCount,Tested,Failed,FinalCode);
 
   return FinalCode;
 }
