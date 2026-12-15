@@ -5,3 +5,9 @@
 *.map
 *.log
 .DS_Store
+
+# host test artifacts
+tests/tree/
+tests/run/
+tests/fixtures/
+tests/unrar_host*
