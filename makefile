@@ -33,7 +33,12 @@ COMMON_OBJ := \
 	$(SRC_DIR)/cmddata.o $(SRC_DIR)/ui.o $(SRC_DIR)/largepage.o
 
 UNRAR_OBJ := $(SRC_DIR)/filestr.o $(SRC_DIR)/recvol.o $(SRC_DIR)/rs.o $(SRC_DIR)/scantree.o $(SRC_DIR)/qopen.o
-PAYLOAD_OBJ := $(SRC_DIR)/ps5_payload.o $(SRC_DIR)/ps5_7z.o $(SRC_DIR)/ps5_7z_stubs.o
+PAYLOAD_OBJ := $(SRC_DIR)/ps5_payload.o $(SRC_DIR)/ps5_7z.o $(SRC_DIR)/ps5_7z_stubs.o $(SRC_DIR)/ps5_zip.o $(SRC_DIR)/ps5_web.o
+
+MINIZ_DIR := miniz
+MINIZ_DEFINES := -DMINIZ_NO_STDIO -DMINIZ_NO_TIME \
+	-DMINIZ_NO_DEFLATE_APIS -DMINIZ_NO_ZLIB_COMPATIBLE_NAMES -D_FILE_OFFSET_BITS=64 -D_LARGEFILE64_SOURCE
+MINIZ_OBJ := $(MINIZ_DIR)/miniz.o
 
 SEVENZ_C_OBJ := \
 	$(LZMA_C_DIR)/7zCrc.o $(LZMA_C_DIR)/7zCrcOpt.o $(LZMA_C_DIR)/7zStream.o $(LZMA_C_DIR)/Aes.o \
@@ -81,14 +86,26 @@ SEVENZ_ARCHIVE_OBJ := \
 	$(SEVENZ_DIR)/Archive/7z/7zSpecStream.o
 
 SEVENZ_OBJ := $(SEVENZ_C_OBJ) $(SEVENZ_COMMON_OBJ) $(SEVENZ_CODEC_OBJ) $(SEVENZ_ARCHIVE_OBJ)
-OBJECTS := $(COMMON_OBJ) $(UNRAR_OBJ) $(PAYLOAD_OBJ) $(SEVENZ_OBJ)
+OBJECTS := $(COMMON_OBJ) $(UNRAR_OBJ) $(PAYLOAD_OBJ) $(SEVENZ_OBJ) $(MINIZ_OBJ)
 
 all: $(ELF)
 
 $(SRC_DIR)/%.o: $(SRC_DIR)/%.cpp
 	$(CXX) $(CXXFLAGS) $(DEFINES) -DUNRAR -c $< -o $@
 
-$(SRC_DIR)/ps5_7z.o: $(SRC_DIR)/ps5_7z.cpp $(SRC_DIR)/ps5_7z.hpp
+$(SRC_DIR)/ps5_payload.o: $(SRC_DIR)/ps5_payload.cpp $(SRC_DIR)/ps5_common.hpp $(SRC_DIR)/ps5_web.hpp $(SRC_DIR)/ps5_7z.hpp $(SRC_DIR)/ps5_zip.hpp
+	$(CXX) $(CXXFLAGS) $(DEFINES) -DUNRAR -c $< -o $@
+
+$(SRC_DIR)/ps5_zip.o: $(SRC_DIR)/ps5_zip.cpp $(SRC_DIR)/ps5_zip.hpp $(SRC_DIR)/ps5_common.hpp
+	$(CXX) $(CXXFLAGS) $(MINIZ_DEFINES) -c $< -o $@
+
+$(SRC_DIR)/ps5_web.o: $(SRC_DIR)/ps5_web.cpp $(SRC_DIR)/ps5_web.hpp $(SRC_DIR)/ps5_common.hpp
+	$(CXX) $(CXXFLAGS) $(DEFINES) -c $< -o $@
+
+$(MINIZ_DIR)/miniz.o: $(MINIZ_DIR)/miniz.c $(MINIZ_DIR)/miniz.h
+	$(CC) $(CFLAGS) -Wno-unused-function $(MINIZ_DEFINES) -c $< -o $@
+
+$(SRC_DIR)/ps5_7z.o: $(SRC_DIR)/ps5_7z.cpp $(SRC_DIR)/ps5_7z.hpp $(SRC_DIR)/ps5_common.hpp
 	$(CXX) $(CXXFLAGS) $(DEFINES) $(SEVENZ_DEFINES) $(SEVENZ_INCLUDES) -DUNRAR -c $< -o $@
 
 $(SRC_DIR)/ps5_7z_stubs.o: $(SRC_DIR)/ps5_7z_stubs.c

@@ -2,6 +2,7 @@
 
 #ifdef PS5_PAYLOAD
 extern "C" void Ps5UnrarProgress(int Percent);
+void Ps5StatusAddBytes(uint64_t Count);
 #endif
 
 ComprDataIO::ComprDataIO()
@@ -189,6 +190,12 @@ void ComprDataIO::UnpWrite(byte *Addr,size_t Count)
     if (!TestMode)
       DestFile->Write(Addr,Count);
   CurUnpWrite+=Count;
+#ifdef PS5_PAYLOAD
+  // Count produced bytes for the web status page. Skipped solid data
+  // (already extracted files decoded in memory on resume) is not counted.
+  if (!SkipUnpCRC)
+    Ps5StatusAddBytes((uint64_t)Count);
+#endif
   if (!SkipUnpCRC)
     UnpHash.Update(Addr,Count);
   ShowUnpWrite();

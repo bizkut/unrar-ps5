@@ -1,0 +1,138 @@
+PASS install ok.rar
+PASS info size ok.rar
+PASS space_check ok ok.rar
+PASS install ok.7z
+PASS info size ok.7z
+PASS space_check ok ok.7z
+PASS install ok.zip
+PASS info size ok.zip
+PASS space_check ok ok.zip
+PASS install volok.part1.rar
+PASS info size volok.part1.rar
+PASS space_check ok volok.part1.rar
+PASS install volok.7z.001
+PASS info size volok.7z.001
+PASS space_check ok volok.7z.001
+PASS error corrupt.rar {} -> ERAR_BAD_DATA
+PASS error pw.rar {} -> ERAR_MISSING_PASSWORD
+PASS password ok pw.rar
+PASS error pw.rar {'archive_password': 'wrong'} -> ERAR_BAD_PASSWORD
+PASS error hp.rar {} -> ERAR_MISSING_PASSWORD
+PASS password ok hp.rar
+PASS error hp.rar {'archive_password': 'wrong'} -> ERAR_BAD_PASSWORD
+PASS error vol.part1.rar {} -> ERAR_EOPEN
+PASS error corrupt.7z {} -> ERAR_BAD_DATA
+PASS error pw.7z {} -> ERAR_MISSING_PASSWORD
+PASS password ok pw.7z
+PASS error pw.7z {'archive_password': 'wrong'} -> ERAR_BAD_DATA
+PASS error hpw.7z {} -> ERAR_MISSING_PASSWORD
+PASS error hpw.7z {'archive_password': 'wrong'} -> ERAR_BAD_PASSWORD
+PASS error vol.7z.001 {} -> ERAR_EOPEN
+PASS error corrupt.zip {} -> ERAR_BAD_DATA
+PASS error enc.zip {} -> ERAR_UNKNOWN_FORMAT
+PASS error evil.zip {} -> ERAR_BAD_ARCHIVE
+PASS rar missing volume name
+PASS 7z missing volume name
+PASS rar failed file name
+PASS test_only ok ok.rar
+PASS test_only ok ok.7z
+PASS test_only ok ok.zip
+PASS test_only ok volok.part1.rar
+PASS test_only fail corrupt.rar
+PASS test_only fail corrupt.7z
+PASS test_only fail corrupt.zip
+PASS test_only fail pw.rar
+PASS test_only whole queue
+PASS space insufficient (resume=1 keeps staging)
+PASS space insufficient (resume=0: v2 cleanup)
+PASS space_check=0 disables
+PASS cleanup removes staging
+PASS archive untouched on failure
+PASS other installed app untouched
+PASS cleanup_on_error=0 keeps staging
+PASS existing install untouched (skip)
+PASS zip auto-scan skips non-app zip and installs app zip
+PASS zip delete_after removes zip
+PASS summary fields
+PASS summary notification
+PASS legacy keys still work
+PASS auto mode no new archives
+PASS default config has new keys
+PASS resume RAR5 solid: killed mid-archive, staging+state kept
+PASS resume RAR5 solid: resumed and skipped done files
+PASS resume RAR5 solid: installed, all hashes match, state removed
+PASS resume RAR5 non-solid: killed mid-archive, staging+state kept
+PASS resume RAR5 non-solid: resumed and skipped done files
+PASS resume RAR5 non-solid: installed, all hashes match, state removed
+PASS resume 7z solid: killed mid-archive, staging+state kept
+PASS resume 7z solid: resumed and skipped done files
+PASS resume 7z solid: installed, all hashes match, state removed
+PASS resume 7z non-solid: killed mid-archive, staging+state kept
+PASS resume 7z non-solid: resumed and skipped done files
+PASS resume 7z non-solid: installed, all hashes match, state removed
+PASS resume ZIP: killed mid-archive, staging+state kept
+PASS resume ZIP: resumed and skipped done files
+PASS resume ZIP: installed, all hashes match, state removed
+PASS resume: journaled file not rewritten on resume
+PASS resume: second interruption also resumes
+PASS resume: changed archive -> state=stale reason=archive_changed, fresh extract
+PASS resume: other archive -> state=stale reason=different_archive
+PASS resume=0: no resume, fresh extract, state removed
+PASS resume: truncated done file rejected and re-extracted
+PASS resume_verify=1: corrupted done file (same size) rejected
+PASS resume: torn last journal line ignored
+PASS resume: all files already done -> action=all_files_done
+PASS resume: non-resumable error (BAD_DATA) removes staging and state
+PASS resume: interrupted archive moved to the front of the queue
+PASS test_only leaves resume state alone
+PASS web: /status.json answers during extraction
+PASS web: / serves the HTML page
+PASS web: /log returns recent log lines
+PASS web: unknown path -> 404
+PASS web: POST -> 405 (read-only)
+PASS web: 6 concurrent clients + 1 idle client served
+PASS web: speed and ETA reported
+PASS web: lingers after queue with state=finished and results
+PASS web: process exits after web_linger, log lines present
+PASS web: URL notified
+PASS web: server gone after exit
+PASS web_port=0 disables the server
+PASS web: bind failure logged, extraction still succeeds
+PASS config: USB config with only test_only=1 is selected
+PASS config: USB config with only resume=0 is selected
+PASS config: USB config with only web_port=0 is selected
+PASS config: USB config with only space_check=0 is selected
+PASS config: USB config with only cleanup_on_error=1 is selected
+PASS config: USB config with only resume_verify=1 is selected
+PASS config: USB config with only web_linger=0 is selected
+PASS config: BOM + CRLF + mixed-case keys + inline comments
+PASS config: password value kept verbatim
+PASS config: BOM on first key, delete_after=TRUE
+PASS non-ASCII password u.rar
+PASS non-ASCII password u.7z
+PASS non-ASCII password uh.7z
+PASS RAR non-ASCII file names under C locale
+PASS 7z absolute member path -> ERAR_BAD_ARCHIVE, staging+state removed
+PASS resume: duplicate member name re-extracted, last copy wins
+PASS space check: wrapped unpacked size -> insufficient
+PASS resume: same archive at a new path (USB remount) resumes
+PASS resume: app installed meanwhile -> stale state and staging removed
+PASS resume RAR5 solid volumes: kill + resume installs identical files
+PASS resume RAR5 volumes: kill + resume installs identical files
+PASS resume 7z volumes: kill + resume installs identical files
+PASS zip-slip abs.zip rejected (ERAR_BAD_ARCHIVE), nothing outside staging
+PASS zip-slip drive.zip rejected (ERAR_BAD_ARCHIVE), nothing outside staging
+PASS zip-slip back.zip rejected (ERAR_BAD_ARCHIVE), nothing outside staging
+PASS zip-slip mid.zip rejected (ERAR_BAD_ARCHIVE), nothing outside staging
+PASS ZIP64 records
+PASS >4 GiB entry: journal size, resume skips it, install complete
+PASS web: slowloris clients are cut off after the request deadline
+PASS web: exits cleanly with clients still connected
+PASS web: /status.json valid JSON for weird file names
+PASS web: oversized request line -> 414
+PASS web: garbage / truncated requests -> 4xx, no crash
+PASS web: request without path -> 400
+PASS web: query string ignored, traversal path -> 404, DELETE -> 405
+PASS web: server still exits normally after bad requests
+
+136/136 passed
